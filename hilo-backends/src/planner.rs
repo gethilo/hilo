@@ -32,10 +32,16 @@
 //!   "local newer" re-push. A `NotFound` stat demotes the listing entry
 //!   to "no remote counterpart"; any other stat error fails the plan
 //!   (an unrevalidatable candidate must not fall back to stale data).
-//!   LIMITATION (documented honestly): revalidation is per-key over keys
-//!   the listing DID report — a remote key entirely absent from a stale
-//!   snapshot cannot be discovered by stat and only appears when the
-//!   listing cache refreshes.
+//!   Discovery half (DF-WARPFS-124): a remote key entirely absent from the
+//!   stale snapshot cannot be found by stat, so when the direction allows
+//!   downloads the remote-only candidate set merges
+//!   [`Backend::walk_authoritative`] — the explicit cache-bypassing listing
+//!   seam — and post-snapshot keys are pulled on Pull/Both instead of
+//!   silently omitted until the listing cache refreshes. Push keeps the
+//!   cached listing: local state is truth, and the authoritative walk must
+//!   not resurrect keys already deleted remotely. A backend that cannot
+//!   bypass its listing cache inherits the `walk` default and keeps that
+//!   residual limitation.
 //! - A direction-blocked resolution (e.g. remote-newer file during a
 //!   `Push`-only run) produces no transfer item; it resolves on the next
 //!   two-way run.
@@ -352,10 +358,30 @@ pub fn plan_sync(
     }
 
     {
+        // DF-WARPFS-124 (discovery): the cached listing cannot report a key
+        // created after its snapshot was frozen. When the direction allows
+        // downloads, merge the AUTHORITATIVE recursive listing (the
+        // cache-bypassing `walk_authoritative` seam) into the remote-only
+        // candidate set, so post-snapshot keys are pulled instead of
+        // silently omitted until the listing cache refreshes. Push keeps
+        // the cached listing unchanged: local state is truth, and the
+        // authoritative walk must not resurrect keys already deleted
+        // remotely.
         let mut remote_keys: Vec<&BackendEntry> = remote
             .iter()
             .filter(|e| !e.is_dir && !local_set.contains(e.key.as_str()))
             .collect();
+        let authoritative = if direction.allows_download() {
+            Some(backend.walk_authoritative("").map_err(SyncError::Backend)?)
+        } else {
+            None
+        };
+        if let Some(auth) = &authoritative {
+            let listed: HashSet<&str> = remote.iter().map(|e| e.key.as_str()).collect();
+            remote_keys.extend(auth.iter().filter(|e| {
+                !e.is_dir && !listed.contains(e.key.as_str()) && !local_set.contains(e.key.as_str())
+            }));
+        }
         remote_keys.sort_by(|a, b| a.key.cmp(&b.key));
         for ro in remote_keys {
             if is_never_synced(&ro.key) {
@@ -1612,6 +1638,14 @@ mod tests {
             self.list(prefix)
         }
 
+        /// The authoritative seam hits the LIVE store (the same freshness
+        /// class as this double's per-key stat/get/put/delete): it is the
+        /// cache-exempt enumeration the planner uses to discover keys the
+        /// frozen snapshot never reported.
+        fn walk_authoritative(&self, prefix: &str) -> Result<Vec<BackendEntry>, BackendError> {
+            self.inner.walk(prefix)
+        }
+
         fn stat(&self, key: &str) -> Result<BackendEntry, BackendError> {
             *self
                 .stat_calls
@@ -1646,10 +1680,11 @@ mod tests {
     ///   witness=none:worker-branch verdict=none:pending-foreman-judge commit=none:self-referential-hash \
     ///   memory=none:pending
     ///
-    /// LIMITATION (proven honestly, not fabricated): revalidation is
-    /// per-key over keys the listing DID report — a remote key entirely
-    /// absent from a stale snapshot cannot be discovered by stat and only
-    /// appears when the listing cache refreshes.
+    /// LIMITATION CLOSED (DF-WARPFS-124, follow-up): revalidation covers
+    /// keys the listing DID report; keys entirely absent from a stale
+    /// snapshot are discovered through the `walk_authoritative` seam —
+    /// proven by `stale_listing_new_remote_key_is_discovered_on_pull`
+    /// below.
     #[test]
     fn stale_listing_is_revalidated_by_per_key_stat() {
         // Arm 1: the stale listing hides a remote-newer change behind an
@@ -1760,6 +1795,118 @@ mod tests {
         assert_eq!(stats.pushed, 0);
         assert!(stats.conflicts.is_empty());
         assert_eq!(read_plain(&root2.join("shared.txt")), "remote-v2-changed");
+    }
+
+    /// DF-WARPFS-124 (AC, discovery half): a remote key created AFTER a
+    /// frozen/cached directory listing is entirely absent from the listing
+    /// the planner walks, so no per-key stat can name it. The planner must
+    /// discover it through the authoritative (`walk_authoritative`) seam
+    /// and pull it on Pull/Both — not silently omit it until the listing
+    /// cache refreshes — and the pull is a routine new-key transfer with NO
+    /// conflict ledger row.
+    ///
+    /// ch:trace row=DF-WARPFS-124 spec=specs/backend-backed-workspace-spec.md#7 wave=none:serial \
+    ///   test=hilo-backends/src/planner.rs::stale_listing_new_remote_key_is_discovered_on_pull \
+    ///   doc=hilo-cli/src/commands/backend.rs evidence=none:worker-commit-only-until-foreman-verification \
+    ///   witness=none:worker-branch verdict=none:pending-foreman-judge commit=none:self-referential-hash \
+    ///   memory=none:pending
+    #[test]
+    fn stale_listing_new_remote_key_is_discovered_on_pull() {
+        // Arm 1: `--pull` (the board's acceptance direction).
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // Steady state: a listed, aligned key (local == remote @ 2000).
+        write_file(root, "aligned.txt", b"steady", 2000);
+        let inner = MockBackend::new();
+        inner.seed("aligned.txt", b"steady", 2000);
+        let backend = StaleListBackend::new(inner);
+        backend.freeze_listing(); // snapshot: aligned.txt only
+
+        // A remote key is created AFTER the snapshot: a dir-cache keeps
+        // serving the snapshot for up to its TTL.
+        backend.inner.seed("new_remote.txt", b"brand-new", 9000);
+        assert!(
+            !backend
+                .walk("")
+                .unwrap()
+                .iter()
+                .any(|e| e.key == "new_remote.txt"),
+            "premise: the frozen listing hides the new key"
+        );
+
+        let eph = empty_ephemeral(root);
+        let plan = plan_sync(&backend, root, &empty_ignore(), &eph, SyncDirection::Pull).unwrap();
+        let dirs: HashMap<&str, SyncDirection> = plan
+            .to_transfer
+            .iter()
+            .map(|i| (i.key.as_str(), i.direction))
+            .collect();
+        assert_eq!(
+            dirs.get("new_remote.txt"),
+            Some(&SyncDirection::Pull),
+            "a remote key absent from the stale snapshot must be discovered and pulled"
+        );
+        assert!(
+            !dirs.contains_key("aligned.txt"),
+            "the aligned listed key stays an equal-mtime no-op"
+        );
+
+        let stats = execute_sync(&plan, &backend, root).unwrap();
+        assert_eq!(stats.pulled, 1);
+        assert_eq!(stats.pushed, 0);
+        assert_eq!(read_plain(&root.join("new_remote.txt")), "brand-new");
+        assert_eq!(local_mtime_unix(&root.join("new_remote.txt")), Some(9000));
+        // Routine new-key transfer: no ledger, no conflict records.
+        assert!(stats.conflicts.is_empty());
+        assert!(
+            !root.join(".vfs/sync/conflicts.jsonl").exists(),
+            "no routine conflict ledger row for the discovered pull"
+        );
+
+        // Repeat pull over the STILL-frozen listing: the pulled file is now
+        // local, so the equal-mtime steady state applies and nothing moves.
+        let plan2 = plan_sync(&backend, root, &empty_ignore(), &eph, SyncDirection::Pull).unwrap();
+        assert!(plan2.to_transfer.is_empty(), "repeat pull is a no-op");
+        let stats2 = execute_sync(&plan2, &backend, root).unwrap();
+        assert_eq!(stats2.transferred, 0);
+        assert!(stats2.conflicts.is_empty());
+
+        // Arm 2: `Both` discovers the post-snapshot key too, without
+        // pushing the aligned listed key back.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let root2 = tmp2.path();
+        write_file(root2, "aligned.txt", b"steady", 2000);
+        let inner2 = MockBackend::new();
+        inner2.seed("aligned.txt", b"steady", 2000);
+        let backend2 = StaleListBackend::new(inner2);
+        backend2.freeze_listing();
+        backend2.inner.seed("new_remote.txt", b"brand-new", 9000);
+
+        let plan = plan_sync(
+            &backend2,
+            root2,
+            &empty_ignore(),
+            &empty_ephemeral(root2),
+            SyncDirection::Both,
+        )
+        .unwrap();
+        let dirs: HashMap<&str, SyncDirection> = plan
+            .to_transfer
+            .iter()
+            .map(|i| (i.key.as_str(), i.direction))
+            .collect();
+        assert_eq!(
+            dirs.get("new_remote.txt"),
+            Some(&SyncDirection::Pull),
+            "Both pulls the post-snapshot remote key"
+        );
+        assert!(!dirs.contains_key("aligned.txt"));
+        let stats = execute_sync(&plan, &backend2, root2).unwrap();
+        assert_eq!(stats.pulled, 1);
+        assert_eq!(stats.pushed, 0);
+        assert_eq!(read_plain(&root2.join("new_remote.txt")), "brand-new");
+        assert!(stats.conflicts.is_empty());
+        assert!(!root2.join(".vfs/sync/conflicts.jsonl").exists());
     }
 
     /// DF-WARPFS-124 (AC2, strengthens DF-WARPFS-67): the persisted

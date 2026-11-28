@@ -162,6 +162,18 @@ pub trait Backend: Send + Sync {
     /// Recursive listing (list + descend); used by plan_sync and stream mount.
     fn walk(&self, prefix: &str) -> Result<Vec<BackendEntry>, BackendError>;
 
+    /// AUTHORITATIVE recursive listing: the same enumeration, bypassing any
+    /// directory-listing cache the backend fronts (DF-WARPFS-124 — rclone
+    /// serve's 5m dir-cache, eventual-consistency stores). Per-key `stat` is
+    /// already cache-exempt; this seam covers the discovery half a stat
+    /// cannot do (a stat cannot name a key it has never seen listed).
+    /// Backends without a listing cache inherit [`Backend::walk`];
+    /// cache-fronting drivers override this so `plan_sync` can discover
+    /// remote keys created after a cached snapshot was frozen.
+    fn walk_authoritative(&self, prefix: &str) -> Result<Vec<BackendEntry>, BackendError> {
+        self.walk(prefix)
+    }
+
     /// The endpoint this backend resolves to, for plan-header disclosure
     /// (DF-WARPFS-12). Only S3 talks to a configurable endpoint; every other
     /// driver runs locally or via an external CLI with its own config.
