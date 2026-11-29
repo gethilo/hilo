@@ -1279,3 +1279,5 @@
 {"id": 10241, "timestamp": "2026-11-29T06:22:58Z", "event_type": "task_created", "actor": "foreman", "tick": null, "ts": null, "task_id": "QA-WARPFS-047", "note": null, "detail": "{\"id\":\"QA-WARPFS-047\",\"status\":\"pending\"}"}
 {"id": 10242, "timestamp": "2026-11-29T07:27:45Z", "event_type": "task_completed", "actor": "foreman", "tick": null, "ts": null, "task_id": "QA-WARPFS-047", "note": null, "detail": "{\"status\":\"complete\"}"}
 {"id": 10243, "timestamp": "2026-11-29T07:56:52Z", "event_type": "task_completed", "actor": "foreman", "tick": null, "ts": null, "task_id": "INT-CI-024", "note": null, "detail": "{\"status\":\"complete\"}"}
+{"id": 10244, "ts": "2026-11-29T09:16:22.621251+00:00", "type": "task_created", "actor": "kara-hermes-owner-ask", "tick": "direct-2026-11-29", "task_id": "DF-WARPFS-181", "detail": {"id": "DF-WARPFS-181", "status": "pending"}}
+{"id": 10245, "ts": "2026-11-29T09:16:22.621251+00:00", "type": "task_created", "actor": "kara-hermes-owner-ask", "tick": "direct-2026-11-29", "task_id": "DF-WARPFS-182", "detail": {"id": "DF-WARPFS-182", "status": "pending"}}
