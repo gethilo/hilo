@@ -1,0 +1,22 @@
+{
+  "tick": "warpfs-foreman-2026-11-29-08-16-35",
+  "project": "warpfs",
+  "mode": "serial",
+  "budget": 8,
+  "base_sha": "0f45aaf35a60d899b525a26cf155d979266735a2",
+  "tasks": [
+    {
+      "id": "INF-CI-021",
+      "worktree": "/home/kara/worktrees/warpfs-INF-CI-021",
+      "branch": "wt/INF-CI-021",
+      "base_sha": "0f45aaf35a60d899b525a26cf155d979266735a2",
+      "model": "glm-5.3-flash",
+      "provider": "opencode-go-2",
+      "served_probe_model": "glm-5.3-flash",
+      "served_probe_provider": "zai-glm-default",
+      "served_probe_base_url": "https://api.z.ai/api/coding/paas/v4/",
+      "routing_status": "mismatch-tracked-by-INT-CI-025",
+      "status": "dispatched"
+    }
+  ]
+}
