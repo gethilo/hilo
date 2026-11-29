@@ -1282,3 +1282,4 @@
 {"id": 10244, "ts": "2026-11-29T09:16:22.621251+00:00", "type": "task_created", "actor": "kara-hermes-owner-ask", "tick": "direct-2026-11-29", "task_id": "DF-WARPFS-181", "detail": {"id": "DF-WARPFS-181", "status": "pending"}}
 {"id": 10245, "ts": "2026-11-29T09:16:22.621251+00:00", "type": "task_created", "actor": "kara-hermes-owner-ask", "tick": "direct-2026-11-29", "task_id": "DF-WARPFS-182", "detail": {"id": "DF-WARPFS-182", "status": "pending"}}
 {"id": 10246, "ts": "2026-11-29T09:28:30.960000+00:00", "type": "task_created", "actor": "kara-hermes-speed-audit", "tick": "direct-2026-11-29", "task_id": "PERF-018", "detail": {"id": "PERF-018", "status": "pending"}}
+{"id": 10247, "ts": null, "type": null, "actor": "foreman", "tick": null, "task_id": "QA-WARPFS-048", "detail": "{\"id\":\"QA-WARPFS-048\",\"status\":\"pending\"}", "timestamp": "2026-11-29T10:04:19.505216+00:00", "event_type": "task_created"}
