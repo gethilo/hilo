@@ -3118,3 +3118,21 @@ tasks:
     default 8766, --port requires --http) consistently with serve.rs/http.rs
   status: in_progress
   created_at: '2026-11-28T14:37:26.701005+00:00'
+- id: QA-WARPFS-047
+  title: 'QA target-binding gate refuses warpfs batteries: add fleet identity-alias
+    registration (warpfs->hilo)'
+  criteria:
+  - 'Deployed driver /home/kara/.hermes/scripts/bunker-qa.sh gains an opt-in identity-alias
+    map (default file /home/kara/.hermes/qa/identity-aliases.jsonl, env override BUNKER_QA_IDENTITY_ALIAS_FILE,
+    JSONL rows alias/identity): claims (target/runner/declared) normalize then resolve
+    through registered aliases; a bridged claim prints an alias-bridge evidence line;
+    repo-identity resolution itself is unchanged. Registration file carries warpfs:hilo.
+    Probes: (1) __target-bind /home/kara/warpfs with CODING_HERMES_PROJECT=warpfs-qa
+    CODING_HERMES_QA_TARGET=warpfs exits 0 with verdict=bound and repo-identity=hilo;
+    (2) same probe with CODING_HERMES_QA_TARGET=crier still exits 3 target-invalid
+    (fail-closed for unregistered targets); (3) with the alias file absent the original
+    refusal returns rc=3; (4) bash -n passes on the driver. No product code under
+    /home/kara/warpfs changes; fix disclosed with exact path+lines.'
+  status: complete
+  created_at: '2026-11-29T07:10:44.205115+00:00'
+  completed_at: '2026-11-29T07:35:10.712539+00:00'
