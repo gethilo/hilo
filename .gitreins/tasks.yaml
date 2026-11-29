@@ -3136,3 +3136,12 @@ tasks:
   status: complete
   created_at: '2026-11-29T07:10:44.205115+00:00'
   completed_at: '2026-11-29T07:35:10.712539+00:00'
+- id: INT-CI-024
+  title: Tier-2 judge LLM lane liveness proof (post-cap-reset)
+  criteria:
+  - A gitreins tier-2 judge completes on this repo with a persisted verdict, proving
+    the judge LLM lane serves after the 2026-11-26 exhaustion (z.ai weekly cap reset
+    due 11-29); this run itself is the evidence.
+  status: complete
+  created_at: '2026-11-29T07:49:48.488093+00:00'
+  completed_at: '2026-11-29T07:56:58.586097+00:00'
