@@ -1,0 +1,11 @@
+{
+  "wave_id": "warpfs-foreman-2026-11-30-10-27-23",
+  "tick": "warpfs-foreman-2026-11-30-10-27-23",
+  "base_sha": "b9ca76f",
+  "rows": [
+    {"id":"DF-WARPFS-183","worktree":"/home/kara/worktrees/warpfs-DF-WARPFS-183","branch":"wt/DF-WARPFS-183"},
+    {"id":"DF-WARPFS-185","worktree":"/home/kara/worktrees/warpfs-DF-WARPFS-185","branch":"wt/DF-WARPFS-185"},
+    {"id":"DF-WARPFS-187","worktree":"/home/kara/worktrees/warpfs-DF-WARPFS-187","branch":"wt/DF-WARPFS-187"},
+    {"id":"DF-WARPFS-188","worktree":"/home/kara/worktrees/warpfs-DF-WARPFS-188","branch":"wt/DF-WARPFS-188"}
+  ]
+}
