@@ -42,6 +42,13 @@ pub fn run(json: bool, path: Option<String>) -> Result<()> {
     };
     let report = audit::audit(&corpus, &root_str, &opts);
 
+    // DF-WARPFS-181 telemetry: audit is a source-corpus report — it consults
+    // no graph edges (resolution-class mix stays zero) and its unresolved
+    // count in scope is the `unknown` bucket: files whose language has no
+    // public-function extractor, so their symbols could not be resolved.
+    crate::commands::telemetry::note_unresolved(report.unknown.count);
+    crate::commands::telemetry::note_answer(if json { "json_report" } else { "text_report" });
+
     if json {
         let out = serde_json::to_string_pretty(&report)
             .context("failed to serialize the audit report as JSON")?;

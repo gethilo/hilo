@@ -29,6 +29,8 @@ const HILO_MANAGED_IGNORE_ENTRIES: &[&str] = &[
     ".vfs/graph/.parse_cache.json",
     ".vfs/graph/.symbols_cache.json",
     ".vfs/graph/.last_reconcile",
+    // DF-WARPFS-181: per-invocation usage telemetry ledger — runtime state.
+    ".vfs/graph/telemetry.jsonl",
 ];
 
 fn append_ignore_section(out: &mut String, header: &str, entries: &[&str]) {

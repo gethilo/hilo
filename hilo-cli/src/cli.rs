@@ -10,12 +10,13 @@
 
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 
 use crate::commands::plugin::PluginCommand;
 use crate::commands::{
     audit, backend, classify, coverage_links, graph, ignore, init, meta, mount, plugin, rollup,
-    sandbox, serve, surfaces, test_classes, wiring, workspace,
+    sandbox, serve, surfaces, telemetry, test_classes, wiring, workspace,
 };
 use crate::sync_direction;
 
@@ -716,21 +717,39 @@ pub fn run() -> anyhow::Result<()> {
                 meta::run(path, args.set.as_deref(), args.value.as_deref())
             }
         },
+        // DF-WARPFS-181: the four graph verbs run telemetrized — each
+        // invocation appends one honest record to the project's
+        // `.vfs/graph/telemetry.jsonl` (best-effort; a telemetry failure
+        // never changes the verb's exit code or its stdout).
         Commands::Graph(GraphCommand::Warm(args)) => {
-            graph::run_warm(args.workspace, args.language, args.changed, args.allow_home)
+            let cwd =
+                std::env::current_dir().context("failed to determine the current directory")?;
+            telemetry::run_telemetrized(&cwd, "graph.warm", || {
+                graph::run_warm(args.workspace, args.language, args.changed, args.allow_home)
+            })
         }
         Commands::Graph(GraphCommand::Stats(args)) => graph::run_stats(args.limit),
-        Commands::Graph(GraphCommand::Related(args)) => graph::run_related(
-            &args.path,
-            args.relation.as_deref(),
-            args.direction.as_deref(),
-        ),
-        Commands::Graph(GraphCommand::Impact(args)) => graph::run_impact(
-            &args.path,
-            args.max_depth,
-            args.format.as_deref(),
-            args.external,
-        ),
+        Commands::Graph(GraphCommand::Related(args)) => {
+            let root = telemetry::query_root();
+            telemetry::run_telemetrized(&root, "graph.related", || {
+                graph::run_related(
+                    &args.path,
+                    args.relation.as_deref(),
+                    args.direction.as_deref(),
+                )
+            })
+        }
+        Commands::Graph(GraphCommand::Impact(args)) => {
+            let root = telemetry::query_root();
+            telemetry::run_telemetrized(&root, "graph.impact", || {
+                graph::run_impact(
+                    &args.path,
+                    args.max_depth,
+                    args.format.as_deref(),
+                    args.external,
+                )
+            })
+        }
         Commands::Graph(GraphCommand::Understand(args)) => {
             graph::run_understand(&args.task, args.budget, args.tier.as_deref())
         }
@@ -764,7 +783,18 @@ pub fn run() -> anyhow::Result<()> {
         Commands::Graph(GraphCommand::Rollup(args)) => {
             rollup::run(args.json, &args.by, args.group.as_deref())
         }
-        Commands::Graph(GraphCommand::Audit(args)) => audit::run(args.json, args.path.clone()),
+        Commands::Graph(GraphCommand::Audit(args)) => {
+            // The audited root is where this invocation's telemetry belongs.
+            let cwd =
+                std::env::current_dir().context("failed to determine the current directory")?;
+            let root = match args.path.as_deref() {
+                Some(p) => std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)),
+                None => cwd,
+            };
+            telemetry::run_telemetrized(&root, "graph.audit", || {
+                audit::run(args.json, args.path.clone())
+            })
+        }
         Commands::Serve(args) => serve::run(args.http, args.mcp, args.port),
         Commands::Backend(backend::BackendCommand::Mount(args)) => backend::run_mount(&args),
         Commands::Backend(backend::BackendCommand::List) => backend::run_list(),

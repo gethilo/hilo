@@ -5119,3 +5119,441 @@ fn graph_warm_thrice_leaves_no_duplicate_edges() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ───────────────── DF-WARPFS-181: built-in usage telemetry ─────────────────
+
+/// The telemetry ledger of a fixture project, parsed as JSON values.
+fn read_telemetry(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let path = dir.join(".vfs").join("graph").join("telemetry.jsonl");
+    let raw = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad telemetry line: {e}: {l}")))
+        .collect()
+}
+
+/// The small deterministic Rust corpus the telemetry fixture drives: two
+/// modules with `ast_exact` import edges and a `lib_test.rs` whose
+/// `tested_by`/`tests` edges are `heuristic` — exactly the guessed/exact_file
+/// distinction the acceptance names.
+fn build_telemetry_fixture(dir: &std::path::Path) {
+    let src = dir.join("src");
+    fs::create_dir_all(&src).expect("failed to create src");
+    fs::write(src.join("lib.rs"), "pub mod foo;\npub mod bar;\n").expect("failed to write lib.rs");
+    fs::write(src.join("foo.rs"), "pub fn f() {}\n").expect("failed to write foo.rs");
+    fs::write(src.join("bar.rs"), "pub fn b() {}\n").expect("failed to write bar.rs");
+    fs::write(src.join("orphan.rs"), "pub fn o() {}\n").expect("failed to write orphan.rs");
+    fs::write(
+        src.join("lib_test.rs"),
+        "use crate::bar;\n\n#[test]\nfn uses_bar() {\n    bar::b();\n}\n",
+    )
+    .expect("failed to write lib_test.rs");
+    // GAP-043: the Rust parser only resolves intra-crate imports to concrete
+    // file paths when the file lives under a Cargo package — without this
+    // manifest `use crate::bar;` emits no edge at all and the fixture would
+    // carry no exact_file rows (verified live).
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"probea\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("failed to write Cargo.toml");
+    init_project(dir);
+}
+
+#[test]
+fn df_warpfs_181_telemetry_fixture_twenty_invocations() {
+    let dir = unique_tempdir("dfwarpfs181-fixture");
+    build_telemetry_fixture(&dir);
+
+    // 20 scripted invocations: 5 warm + 5 impact + 5 related + 5 audit.
+    let scripted: &[(&[&str], bool)] = &[
+        (&["graph", "warm"], true),
+        (&["graph", "warm"], true),
+        (&["graph", "warm"], true),
+        (&["graph", "warm"], true),
+        (&["graph", "warm"], true),
+        (&["graph", "impact", "src/lib.rs"], true),
+        (&["graph", "impact", "src/lib.rs", "--format", "json"], true),
+        (&["graph", "impact", "src/bar.rs"], true),
+        (&["graph", "impact", "src/orphan.rs"], true),
+        // A bogus subject must error AND still record its invocation.
+        (&["graph", "impact", "src/definitely_not_here.rs"], false),
+        (&["graph", "related", "src/lib.rs"], true),
+        (
+            &["graph", "related", "src/lib.rs", "--direction", "reverse"],
+            true,
+        ),
+        (&["graph", "related", "src/orphan.rs"], true),
+        (
+            &[
+                "graph",
+                "related",
+                "src/lib_test.rs",
+                "--direction",
+                "reverse",
+            ],
+            true,
+        ),
+        // lib_test.rs's forward edges are the ast_exact import + tested_by
+        // rows to bar.rs (the manifest-backed GAP-043 resolution).
+        (&["graph", "related", "src/lib_test.rs"], true),
+        (&["graph", "audit"], true),
+        (&["graph", "audit", "--json"], true),
+        (&["graph", "audit"], true),
+        (&["graph", "audit", "--json"], true),
+        (&["graph", "audit"], true),
+    ];
+    assert_eq!(scripted.len(), 20, "the fixture is 20 scripted invocations");
+
+    let mut stdout_by_index: Vec<Option<String>> = Vec::new();
+    for (args, expect_ok) in scripted {
+        let output = run_hilo_with_retry(hilo_cmd().args(*args).current_dir(&dir));
+        if *expect_ok {
+            assert!(
+                output.status.success(),
+                "hilo {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            stdout_by_index.push(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+        } else {
+            assert!(
+                !output.status.success(),
+                "bogus subject must error, not answer: {}",
+                args.join(" ")
+            );
+            stdout_by_index.push(None);
+        }
+    }
+
+    let records = read_telemetry(&dir);
+    assert_eq!(
+        records.len(),
+        20,
+        "each scripted invocation appends exactly one record"
+    );
+
+    // Every record carries every required field, populated.
+    let mut per_verb: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record["version"], 1, "schema version: {record}");
+        let verb = record["verb"].as_str().expect("verb must be a string");
+        per_verb.entry(verb).and_modify(|n| *n += 1).or_insert(1);
+        assert!(
+            record["duration_ms"].is_u64(),
+            "duration must be populated: {record}"
+        );
+        for class in ["exact_file", "package", "guessed", "unresolved"] {
+            assert!(
+                record["resolution_class"][class].is_u64(),
+                "resolution class {class} must be populated: {record}"
+            );
+        }
+        assert!(
+            record["unresolved_count"].is_u64(),
+            "unresolved count must be populated: {record}"
+        );
+        let freshness = record["freshness_state"]
+            .as_str()
+            .expect("freshness string");
+        assert!(
+            matches!(freshness, "fresh" | "stale" | "unknown"),
+            "freshness state must be one of the three honest values: {record}"
+        );
+        let shape = record["answer_shape"]
+            .as_str()
+            .expect("answer shape string");
+        assert!(
+            !shape.is_empty(),
+            "answer shape must be populated: {record}"
+        );
+        // Errors record honestly.
+        if stdout_by_index[index].is_none() {
+            assert_eq!(
+                shape, "error",
+                "a failed invocation records answer_shape=error: {record}"
+            );
+        }
+    }
+    assert_eq!(per_verb.get("graph.warm"), Some(&5));
+    assert_eq!(per_verb.get("graph.impact"), Some(&5));
+    assert_eq!(per_verb.get("graph.related"), Some(&5));
+    assert_eq!(per_verb.get("graph.audit"), Some(&5));
+
+    // Warm is the first record: the whole corpus's edges in one mix, so a
+    // single record already carries BOTH classes.
+    assert!(
+        records[0]["resolution_class"]["exact_file"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "warm must consult exact_file edges (ast_exact imports): {}",
+        records[0]
+    );
+    assert!(
+        records[0]["resolution_class"]["guessed"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "warm must consult guessed edges (heuristic tested_by): {}",
+        records[0]
+    );
+
+    // Guessed vs exact_file, per record:
+    //  - impact src/lib.rs (index 5) reaches lib_test.rs through the
+    //    heuristic tested_by edge → guessed rows.
+    assert!(
+        records[5]["resolution_class"]["guessed"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "impact on lib.rs must consult a guessed edge: {}",
+        records[5]
+    );
+    //  - related src/lib_test.rs forward (index 14) reaches bar.rs through
+    //    the manifest-backed ast_exact import + tested_by rows → exact_file
+    //    rows. Same ledger, different records: the two classes are the
+    //    distinguishable quantities the acceptance names.
+    assert!(
+        records[14]["resolution_class"]["exact_file"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "related on lib_test.rs must consult exact_file edges: {}",
+        records[14]
+    );
+
+    // Answer shapes match what the verbs actually printed.
+    assert_eq!(
+        records[5]["answer_shape"],
+        format!("dependents:{}", {
+            let out = stdout_by_index[5].as_ref().unwrap();
+            out.lines()
+                .filter(|l| !l.is_empty() && !l.starts_with("note:"))
+                .count()
+        })
+    );
+    assert_eq!(records[6]["answer_shape"], "json");
+    assert_eq!(records[12]["answer_shape"], "no_edges");
+    assert_eq!(
+        records[11]["answer_shape"],
+        format!("edges:{}", {
+            let out = stdout_by_index[11].as_ref().unwrap();
+            // The reverse summary line ("N direct ... dependents") precedes rows.
+            out.lines().filter(|l| l.contains("→")).count()
+        })
+    );
+    assert_eq!(records[15]["answer_shape"], "text_report");
+    assert_eq!(records[16]["answer_shape"], "json_report");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// GET a path from a loopback server, returning the raw HTTP response body.
+fn http_get(addr: std::net::SocketAddr, path: &str) -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2))?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes())?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+#[test]
+fn df_warpfs_181_metrics_parity_serve_http_18766() {
+    let dir = unique_tempdir("dfwarpfs181-metrics");
+    build_telemetry_fixture(&dir);
+
+    // A small scripted drive so the ledger is non-trivial but stable.
+    for args in [
+        &["graph", "warm"][..],
+        &["graph", "impact", "src/lib.rs"],
+        &["graph", "impact", "src/lib.rs", "--format", "json"],
+        &["graph", "related", "src/lib.rs"],
+        &["graph", "audit"],
+    ] {
+        let output = run_hilo_with_retry(hilo_cmd().args(args).current_dir(&dir));
+        assert!(
+            output.status.success(),
+            "hilo {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Expected counters, computed straight from the JSONL the verbs wrote.
+    let records = read_telemetry(&dir);
+    assert_eq!(records.len(), 5, "five invocations, five records");
+    let mut expected: std::collections::BTreeMap<String, serde_json::Value> =
+        std::collections::BTreeMap::new();
+    for record in &records {
+        let verb = record["verb"].as_str().unwrap().to_string();
+        let entry = expected.entry(verb).or_insert_with(|| {
+            serde_json::json!({
+                "calls": 0, "total_duration_ms": 0, "unresolved_total": 0,
+                "stale_answers": 0,
+                "resolution_class": {"exact_file": 0, "package": 0, "guessed": 0, "unresolved": 0},
+            })
+        });
+        entry["calls"] = serde_json::json!(entry["calls"].as_u64().unwrap_or(0) + 1);
+        entry["total_duration_ms"] = serde_json::json!(
+            entry["total_duration_ms"].as_u64().unwrap_or(0)
+                + record["duration_ms"].as_u64().unwrap_or(0)
+        );
+        entry["unresolved_total"] = serde_json::json!(
+            entry["unresolved_total"].as_u64().unwrap_or(0)
+                + record["unresolved_count"].as_u64().unwrap_or(0)
+        );
+        if record["freshness_state"] == "stale" {
+            entry["stale_answers"] =
+                serde_json::json!(entry["stale_answers"].as_u64().unwrap_or(0) + 1);
+        }
+        for class in ["exact_file", "package", "guessed", "unresolved"] {
+            entry["resolution_class"][class] = serde_json::json!(
+                entry["resolution_class"][class].as_u64().unwrap_or(0)
+                    + record["resolution_class"][class].as_u64().unwrap_or(0)
+            );
+        }
+    }
+
+    // Start the real server on the acceptance-pinned port and read /metrics.
+    let port: u16 = 18766;
+    let mut child = hilo_cmd()
+        .args(["serve", "--http", "--port", "18766"])
+        .current_dir(&dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("failed to spawn hilo serve --http");
+
+    let mut body = None;
+    let mut last_err = None;
+    // The readiness contract: serve fails fast on a bind error, so give the
+    // listener a bounded poll before declaring failure.
+    for _ in 0..100 {
+        match std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_secs(1),
+        ) {
+            Ok(_) => {
+                if let Ok(raw) = http_get(
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                    "/metrics",
+                ) {
+                    let b = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    if serde_json::from_str::<serde_json::Value>(&b).is_ok() {
+                        body = Some(b);
+                        break;
+                    }
+                }
+                last_err = Some("metrics body was not JSON".to_string());
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
+    let kill = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let body = match body {
+        Some(body) => body,
+        None => {
+            kill(&mut child);
+            panic!(
+                "GET /metrics on :18766 never succeeded: {:?} (is the port already taken?)",
+                last_err
+            );
+        }
+    };
+    let metrics: serde_json::Value = serde_json::from_str(&body)
+        .unwrap_or_else(|e| panic!("metrics body is not JSON: {e}: {body}"));
+    kill(&mut child);
+
+    let served = &metrics["graph_telemetry"]["verbs"];
+    for (verb, expected_entry) in &expected {
+        for (field, want) in [
+            ("calls", expected_entry["calls"].clone()),
+            (
+                "total_duration_ms",
+                expected_entry["total_duration_ms"].clone(),
+            ),
+            (
+                "unresolved_total",
+                expected_entry["unresolved_total"].clone(),
+            ),
+            ("stale_answers", expected_entry["stale_answers"].clone()),
+        ] {
+            assert_eq!(
+                served[verb.as_str()][field], want,
+                "metrics {verb}.{field} must match the JSONL: served={served} expected={expected_entry}"
+            );
+        }
+        for class in ["exact_file", "package", "guessed", "unresolved"] {
+            assert_eq!(
+                served[verb.as_str()]["resolution_class"][class],
+                expected_entry["resolution_class"][class],
+                "metrics {verb}.{class} must match the JSONL: {served}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn df_warpfs_181_readonly_telemetry_preserves_exit_and_stdout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_tempdir("dfwarpfs181-readonly");
+    build_telemetry_fixture(&dir);
+    let ledger = dir.join(".vfs").join("graph").join("telemetry.jsonl");
+    let set_ro = |ro: bool| {
+        let mut perms = fs::metadata(&ledger).unwrap().permissions();
+        perms.set_mode(if ro { 0o444 } else { 0o644 });
+        fs::set_permissions(&ledger, perms).unwrap();
+    };
+
+    // warm: one full warm to build the cache, then a cached-warm baseline.
+    run_hilo_ok(&dir, &["graph", "warm"]);
+    let warm_base = run_hilo_ok(&dir, &["graph", "warm"]);
+    let impact_base = run_hilo_ok(&dir, &["graph", "impact", "src/lib.rs"]);
+    let related_base = run_hilo_ok(&dir, &["graph", "related", "src/lib.rs"]);
+    let audit_base = run_hilo_ok(&dir, &["graph", "audit"]);
+
+    // Make the ledger read-only: from here every append is refused.
+    set_ro(true);
+    let before = fs::read_to_string(&ledger).unwrap();
+
+    let warm_ro = run_hilo_ok(&dir, &["graph", "warm"]);
+    let impact_ro = run_hilo_ok(&dir, &["graph", "impact", "src/lib.rs"]);
+    let related_ro = run_hilo_ok(&dir, &["graph", "related", "src/lib.rs"]);
+    let audit_ro = run_hilo_ok(&dir, &["graph", "audit"]);
+
+    let after = fs::read_to_string(&ledger).unwrap();
+    // Restore before cleanup so tempdir removal cannot wedge.
+    set_ro(false);
+
+    assert_eq!(warm_ro, warm_base, "warm stdout must be unchanged");
+    assert_eq!(impact_ro, impact_base, "impact stdout must be unchanged");
+    assert_eq!(related_ro, related_base, "related stdout must be unchanged");
+    assert_eq!(audit_ro, audit_base, "audit stdout must be unchanged");
+    assert_eq!(
+        after, before,
+        "a refused telemetry append must write nothing"
+    );
+    assert_eq!(
+        fs::read_to_string(&ledger).unwrap().lines().count(),
+        5,
+        "exactly the four baseline records + the first warm remain"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
