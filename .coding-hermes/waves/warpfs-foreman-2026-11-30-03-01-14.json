@@ -1,0 +1,33 @@
+{
+  "tick_id": "warpfs-foreman-2026-11-30-03-01-14",
+  "project": "warpfs",
+  "base": "origin/master",
+  "base_sha": "d6f042e0af3247c6f40b0c65a0860ff8ad024f59",
+  "wave_budget": 8,
+  "workers": [
+    {
+      "task_id": "DF-WARPFS-182",
+      "worktree": "/home/kara/worktrees/warpfs-DF-WARPFS-182",
+      "branch": "wt/DF-WARPFS-182",
+      "base_sha": "d6f042e",
+      "model": "glm-5.3-flash",
+      "provider": "opencode-go-2",
+      "status": "admitted",
+      "independent_of": ["DF-WARPFS-124"]
+    },
+    {
+      "task_id": "DF-WARPFS-124",
+      "worktree": "/home/kara/worktrees/warpfs-DF-WARPFS-124",
+      "branch": "wt/DF-WARPFS-124",
+      "base_sha": "d6f042e",
+      "model": "glm-5.3-flash",
+      "provider": "opencode-go-2",
+      "status": "admitted",
+      "independent_of": ["DF-WARPFS-182"]
+    }
+  ],
+  "independence_proof": "no depends_on edges on either row (deps=[]); disjoint seams: DF-182 = hilo-cli/commands + hilo-graph telemetry; DF-124 = hilo-backends sync/planner + docs",
+  "recovery_note": "prior wave warpfs-foreman-2026-11-30-00-02-49 recovered/closed this tick before dispatch (content landed d3ed813+4029c62, verdicts PASS, manifest finished)",
+  "not_touching": ["QA-WARPFS-025", "QA-WARPFS-026", "QA-WARPFS-027", "QA-WARPFS-031", "QA-WARPFS-035", "QA-WARPFS-040", "DF-WARPFS-74", "DF-WARPFS-81", "DF-WARPFS-143", "DF-WARPFS-180", "RELEASE-012", "SCHED-WARPFS-1", "INT-CI-023", "INT-CI-025", "DF-WARPFS-172"],
+  "created_at": "2026-11-30T03:22:00Z"
+}
