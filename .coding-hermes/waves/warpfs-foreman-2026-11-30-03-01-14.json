@@ -12,8 +12,14 @@
       "base_sha": "d6f042e",
       "model": "glm-5.3-flash",
       "provider": "opencode-go-2",
-      "status": "admitted",
-      "independent_of": ["DF-WARPFS-124"]
+      "status": "landed",
+      "independent_of": ["DF-WARPFS-124"],
+      "landed_sha": "8564ced73d50acae719a4243895b59390b32f46e",
+      "judge": "589b7ddf",
+      "judge_verdict": "PASS (tier1 green, all 6 items PASS with live seeded-ledger/empty-ledger/read-only evidence)",
+      "ci": "GREEN (Build & Test on 8564ced)",
+      "row": "closed complete (TR-251 evidence run 589b7ddf)",
+      "interruption": "two worker sessions died mid-turn on gateway disconnects; work reached its commit and foreman verified independently (93/0 cli suite)"
     },
     {
       "task_id": "DF-WARPFS-124",
@@ -22,8 +28,11 @@
       "base_sha": "d6f042e",
       "model": "glm-5.3-flash",
       "provider": "opencode-go-2",
-      "status": "admitted",
-      "independent_of": ["DF-WARPFS-182"]
+      "status": "wip-preserved",
+      "independent_of": ["DF-WARPFS-182"],
+      "branch_head": "ee448a7",
+      "interruption": "worker sessions repeatedly died on gateway disconnects/session.create failures; foreman salvaged the partial freshness-contract work as wip(DF-WARPFS-124) on the branch. Worker later resumed server-side and was running the live rclone 5m dir-cache battery (note + TTL assertions passing) at tick close; row stays pending for the next tick to finish + judge",
+      "next_action": "resume wt/DF-WARPFS-124: finish battery/commit final message, run rust-lint.sh + cargo test -p hilo_backends --lib, merge, judge, close"
     }
   ],
   "independence_proof": "no depends_on edges on either row (deps=[]); disjoint seams: DF-182 = hilo-cli/commands + hilo-graph telemetry; DF-124 = hilo-backends sync/planner + docs",
