@@ -19,7 +19,7 @@ pub mod sync;
 
 pub use backend::{
     mount_for_path, read_mount_entries, BackendConfig, BackendEntry, BackendError, BackendKind,
-    BackendRegistry, LocalDriver, MockBackend, MountEntry, SyncMode, SyncTool,
+    BackendRegistry, ListingFreshness, LocalDriver, MockBackend, MountEntry, SyncMode, SyncTool,
 };
 pub use ephemeral::{EphemeralClass, EphemeralEntry, EphemeralError, EphemeralMatcher};
 pub use external::ExternalToolDriver;

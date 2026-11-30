@@ -42,6 +42,13 @@
 //!   not resurrect keys already deleted remotely. A backend that cannot
 //!   bypass its listing cache inherits the `walk` default and keeps that
 //!   residual limitation.
+//!   Honesty arm (DF-WARPFS-124 rework): since no serve-cache-exempt
+//!   enumeration exists over plain ListObjectsV2, the residual is
+//!   DISCLOSED rather than hidden — [`plan_sync`] records the backend's
+//!   [`ListingFreshness`](crate::backend::ListingFreshness) verdict on the
+//!   plan, and the CLI prints the cache-bound staleness note on
+//!   pull/two-way runs, so a `0 to transfer` plan behind a dir-cache never
+//!   reads as "the remote is fully seen".
 //! - A direction-blocked resolution (e.g. remote-newer file during a
 //!   `Push`-only run) produces no transfer item; it resolves on the next
 //!   two-way run.
@@ -143,6 +150,13 @@ pub struct SyncPlan {
     /// Files skipped because they are unmaterialized stream placeholders
     /// (`user.vfs.materialized = "false"`) — no local truth, never pushed (§8.5).
     pub skipped_placeholders: usize,
+    /// DF-WARPFS-124 (staleness contract): the backend's listing-freshness
+    /// verdict for the listing this plan was built from. `Some(Current)` =
+    /// provably current; `Some(CacheBound { .. })` = the listing may be a
+    /// cached snapshot and keys changed after it may be missed until TTL
+    /// expiry (surfaces print the staleness note). `None` = the plan was
+    /// hand-built, not produced by [`plan_sync`].
+    pub listing_freshness: Option<crate::backend::ListingFreshness>,
 }
 
 /// Which side won a last-writer-wins resolution.
@@ -260,7 +274,18 @@ pub fn plan_sync(
     ephemeral: &EphemeralMatcher,
     direction: SyncDirection,
 ) -> Result<SyncPlan, SyncError> {
-    let mut plan = SyncPlan::default();
+    // DF-WARPFS-124 (staleness contract): record whether the backend can
+    // prove the listing below is current. Cached-snapshot listings are the
+    // rclone-serve dir-cache / eventual-consistency shape; the note is
+    // printed by the sync surface instead of planning silently. The
+    // stat-revalidation + walk_authoritative arms above narrow the exposure
+    // but cannot prove discovery of post-snapshot keys over plain
+    // ListObjectsV2 — so a CacheBound verdict travels with the plan and
+    // names the residual staleness.
+    let mut plan = SyncPlan {
+        listing_freshness: Some(backend.listing_freshness()),
+        ..SyncPlan::default()
+    };
 
     let local = walk_local(workspace_root)?;
     let remote = backend.walk("")?;
@@ -1981,6 +2006,80 @@ mod tests {
             ledger2.lines().count(),
             1,
             "no false conflict rows on repeat sync"
+        );
+    }
+
+    /// DF-WARPFS-124 (staleness contract, unit arms): the plan records the
+    /// backend's listing-freshness verdict — `Current` for the plain
+    /// filesystem driver (its listing IS the store), `CacheBound` for any
+    /// driver that cannot prove listing currency — and the note text is
+    /// rendered exactly for the cache-bound case.
+    #[test]
+    fn plan_carries_listing_freshness_verdict_and_note_text() {
+        // Plain fs: provably current, no note.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(root, "a.txt", b"a", 1000);
+        let backend_root = root.join("backend-root");
+        std::fs::create_dir_all(&backend_root).unwrap();
+        let local =
+            crate::backend::LocalDriver::new(backend_root, crate::backend::SyncMode::Mirror);
+        let plan = plan_sync(
+            &local,
+            root,
+            &empty_ignore(),
+            &empty_ephemeral(root),
+            SyncDirection::Pull,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.listing_freshness,
+            Some(crate::backend::ListingFreshness::Current)
+        );
+        assert_eq!(
+            crate::backend::ListingFreshness::Current.staleness_note(),
+            None,
+            "a current listing must stay annotation-free"
+        );
+
+        // A driver that does not declare freshness (the local MockBackend
+        // double inherits the trait default) cannot prove currency ->
+        // CacheBound + the note.
+        let backend = MockBackend::new();
+        let plan = plan_sync(
+            &backend,
+            root,
+            &empty_ignore(),
+            &empty_ephemeral(root),
+            SyncDirection::Pull,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.listing_freshness,
+            Some(crate::backend::ListingFreshness::CacheBound { max_ttl_secs: None })
+        );
+        let note = crate::backend::ListingFreshness::CacheBound { max_ttl_secs: None }
+            .staleness_note()
+            .expect("CacheBound always renders the note");
+        assert!(
+            note.starts_with("note: remote listing may be cache-bound; "),
+            "{note}"
+        );
+        assert!(
+            note.ends_with("keys changed after the cached listing may be missed until TTL expiry"),
+            "{note}"
+        );
+
+        // A KNOWN TTL is named in the note (e.g. a serve flag the driver can
+        // see); unknown TTLs render without the parenthetical.
+        let note = crate::backend::ListingFreshness::CacheBound {
+            max_ttl_secs: Some(300),
+        }
+        .staleness_note()
+        .unwrap();
+        assert!(
+            note.contains("cache-bound (dir-cache TTL up to 300s)"),
+            "{note}"
         );
     }
 }

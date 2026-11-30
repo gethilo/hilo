@@ -3707,6 +3707,72 @@ fn backend_sync_local_pushes_pulls_and_filters() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// DF-WARPFS-124 (staleness contract, plain-fs arm): a `local` backend's
+/// listing IS the store's current state, so its sync output — including a
+/// `--pull` that transfers nothing — must stay annotation-free. The
+/// positive arm (an S3-family backend behind a real dir-cache prints the
+/// note) is the live battery in scripts/df-warpfs-124-staleness-battery.sh;
+/// the driver/plan unit arms live in hilo-backends (s3driver_declares_
+/// cache_bound_listing_freshness, plan_carries_listing_freshness_verdict_
+/// and_note_text).
+#[test]
+fn backend_sync_local_backend_prints_no_staleness_note() {
+    let dir = unique_tempdir("backend-sync-freshness");
+    let workspace = dir.join("workspace");
+    let backend_root = dir.join("backend-root");
+    fs::create_dir_all(&workspace).expect("failed to create workspace");
+    fs::create_dir_all(&backend_root).expect("failed to create backend root");
+    fs::write(workspace.join("a.txt"), "local\n").expect("failed to write a.txt");
+    write_mounts_yaml(
+        &workspace,
+        &format!(
+            "- name: plainfs\n  type: local\n  prefix: {}\n  mode: mirror\n",
+            backend_root.display()
+        ),
+    );
+
+    // --pull on a plain-fs backend: provably current listing, "0 to
+    // transfer" must NOT come with a cache-bound staleness note.
+    let pull = hilo_cmd()
+        .args(["backend", "sync", "--pull"])
+        .current_dir(&workspace)
+        .output()
+        .expect("failed to spawn pull sync");
+    assert!(
+        pull.status.success(),
+        "local --pull failed: {}",
+        String::from_utf8_lossy(&pull.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&pull.stdout);
+    assert!(
+        stdout.contains("0 to transfer"),
+        "expected no-op plan: {stdout}"
+    );
+    assert!(
+        !stdout.contains("cache-bound"),
+        "plain-fs backend must never print the staleness note: {stdout}"
+    );
+    assert!(
+        !stdout.contains("TTL expiry"),
+        "plain-fs backend must never print the staleness note: {stdout}"
+    );
+
+    // --both: same contract.
+    let both = hilo_cmd()
+        .args(["backend", "sync"])
+        .current_dir(&workspace)
+        .output()
+        .expect("failed to spawn both sync");
+    assert!(both.status.success());
+    let stdout = String::from_utf8_lossy(&both.stdout);
+    assert!(
+        !stdout.contains("cache-bound") && !stdout.contains("TTL expiry"),
+        "plain-fs backend must never print the staleness note: {stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn backend_sync_selector_targets_one_mount_and_rejects_unknown() {
     // DF-WARPFS-122: --backend <NAME> syncs only the named mount, so one

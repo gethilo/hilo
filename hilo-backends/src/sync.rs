@@ -481,6 +481,17 @@ pub struct SyncPlan {
 /// Sync engine between a local directory and an S3 bucket prefix. The run's
 /// [`SyncDirection`] bounds which hemisphere transfers (planner parity):
 /// Push uploads only, Pull downloads only, Both is the full two-way mirror.
+///
+/// Listing-freshness contract (DF-WARPFS-124): the engine enumerates remote
+/// objects through plain ListObjectsV2, which CANNOT prove listing currency
+/// behind a dir-cache-fronting endpoint (`rclone serve s3
+/// --dir-cache-time …`) — the cache TTL bounds every enumeration and
+/// per-key HEAD is TTL-bound too, so no cache-exempt enumeration exists.
+/// The CLI surface that drives this engine therefore prints the staleness
+/// note ("note: remote listing may be cache-bound …") on every
+/// pull/two-way run instead of letting a `0 downloaded` completion read as
+/// "the remote is fully seen"; the note text is
+/// [`crate::backend::ListingFreshness::staleness_note`].
 pub struct SyncEngine {
     client: S3Client,
     bucket: String,

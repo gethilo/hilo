@@ -1850,6 +1850,18 @@ impl crate::backend::Backend for S3Driver {
         self.endpoint_display.clone()
     }
 
+    /// DF-WARPFS-124 (staleness contract): the S3 driver enumerates through
+    /// plain ListObjectsV2, which CANNOT prove listing currency — an
+    /// S3-compatible endpoint may front a directory cache (`rclone serve s3
+    /// --dir-cache-time …`, TTL-bound for every enumeration AND per-key
+    /// HEAD) or an eventual-consistency store. The driver cannot know a
+    /// server-side dir-cache TTL from the wire, so it reports `CacheBound`
+    /// with no bound and the sync surface names the staleness instead of
+    /// planning silently against a snapshot.
+    fn listing_freshness(&self) -> crate::backend::ListingFreshness {
+        crate::backend::ListingFreshness::CacheBound { max_ttl_secs: None }
+    }
+
     fn list(&self, prefix: &str) -> Result<Vec<BackendEntry>, BackendError> {
         let full = self.full_key(prefix);
         let metas = self
@@ -1992,6 +2004,24 @@ mod s3driver_tests {
         assert!(
             drop_result.is_ok(),
             "S3Driver::drop must be safe inside a Tokio runtime"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn s3driver_declares_cache_bound_listing_freshness() {
+        let cfg = crate::backend::BackendConfig {
+            kind: crate::backend::BackendKind::S3,
+            name: "freshness-test".into(),
+            bucket: Some("test-bucket".into()),
+            endpoint: Some("http://127.0.0.1:1".into()),
+            ..Default::default()
+        };
+        let driver =
+            S3Driver::new(&cfg).expect("explicit endpoint client construction needs no network");
+        assert_eq!(
+            driver.listing_freshness(),
+            crate::backend::ListingFreshness::CacheBound { max_ttl_secs: None },
+            "S3 cannot prove listing currency — it must disclose"
         );
     }
 

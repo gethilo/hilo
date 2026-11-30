@@ -21,7 +21,9 @@ pub enum BackendCommand {
     Mount(Box<MountArgs>),
     /// List all mounted backends.
     List,
-    /// Sync a mounted backend against the current workspace.
+    /// Sync a mounted backend against the current workspace. Pull/two-way
+    /// runs against a backend that cannot prove listing currency (s3 et al.)
+    /// print a cache-bound staleness note (DF-WARPFS-124).
     Sync(SyncArgs),
     /// Detect sync tools and credentials for a backend type (writes nothing).
     Setup(SetupArgs),
@@ -367,6 +369,18 @@ pub fn run_sync(args: &SyncArgs) -> Result<()> {
             plan.skipped_ephemeral,
             plan.skipped_placeholders,
         );
+
+        // DF-WARPFS-124 (staleness contract): when the backend cannot prove
+        // its listing is current (S3-family drivers — the endpoint may front
+        // a dir-cache or be eventually consistent), the plan must not exit 0
+        // silent on "0 to transfer": name the staleness. Push-only runs keep
+        // the cached listing deliberately (local state is truth; a stale
+        // listing under-deletes, which is safe), so no note there.
+        if direction.allows_download() {
+            if let Some(note) = plan.listing_freshness.and_then(|f| f.staleness_note()) {
+                println!("{note}");
+            }
+        }
 
         let stats = match hilo_backends::planner::execute_sync(&plan, backend.as_ref(), &root) {
             Ok(s) => s,

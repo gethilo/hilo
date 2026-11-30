@@ -1330,6 +1330,26 @@ appends a row to `.vfs/sync/conflicts.jsonl` (one JSONL record per conflict,
 carrying `kind: "divergent_overwrite"`). A clean incremental push where only
 the local side changed appends zero rows and reports `0 conflicts`.
 
+Listing freshness (DF-WARPFS-124): a remote listing may be a CACHED
+snapshot, not the store's current state — `rclone serve s3
+--dir-cache-time 5m` fronts ListObjectsV2 with a directory cache that is
+TTL-bound for every enumeration (per-key HEAD/stat is TTL-bound too), and
+some stores are eventually consistent. On `--pull`/`--both` runs against a
+backend that cannot prove listing currency (the `s3` and external-tool
+drivers), sync prints:
+
+    note: remote listing may be cache-bound (dir-cache TTL up to Ns); keys changed after the cached listing may be missed until TTL expiry
+
+(the TTL parenthetical appears only when the driver knows a bound; hilo
+never can for S3). A `0 to transfer` plan behind such a store means
+"nothing new in the listing hilo could see", not "the remote is fully
+seen": keys created or changed after the cached snapshot may stay
+invisible until the cache expires — re-run after the TTL window. Push-only
+runs deliberately keep the cached listing (local state is truth, and a
+stale listing under-deletes, which is safe), so they print no note. The
+`local` backend (plain filesystem) proves currency and never prints the
+note.
+
 ### `setup`
 
 Detect sync tools and credentials for a backend type. Writes nothing.
@@ -1434,6 +1454,14 @@ hilo workspace sync --bucket my-bucket --prefix data --at ./ws --dry-run
 hilo workspace sync --bucket my-bucket --prefix data --at ./ws --push   # upload only
 hilo workspace sync --bucket my-bucket --prefix data --at ./ws --pull   # download only
 ```
+
+Listing freshness (DF-WARPFS-124): the native S3 engine enumerates through
+plain ListObjectsV2, which cannot prove listing currency behind a
+dir-cache-fronting endpoint — the same staleness contract as
+`hilo backend sync` applies (see that section): on `--pull`/`--both` runs
+the engine prints the cache-bound staleness note; a "0 downloaded"
+completion behind a dir-cache means "nothing new in the cached listing",
+not "the remote is fully seen".
 
 ### `ephemeral`
 

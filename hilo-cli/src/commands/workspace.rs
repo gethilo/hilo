@@ -383,6 +383,18 @@ pub fn run_workspace_sync(
             },
         );
 
+        // DF-WARPFS-124 (staleness contract): the native S3 engine
+        // enumerates through plain ListObjectsV2, which cannot prove
+        // listing currency behind a dir-cache-fronting endpoint
+        // (`rclone serve s3 --dir-cache-time …`) — HEAD is TTL-bound too.
+        // Name the staleness on every pull/two-way run instead of letting a
+        // "0 downloaded" completion read as "remote is fully seen".
+        if !matches!(direction, SyncDirectionArg::Push) {
+            let note = hilo_backends::ListingFreshness::CacheBound { max_ttl_secs: None }
+                .staleness_note()
+                .expect("CacheBound always renders the note");
+            println!("{note}");
+        }
         let plan = if dry_run {
             println!("dry-run: sync plan follows");
             engine

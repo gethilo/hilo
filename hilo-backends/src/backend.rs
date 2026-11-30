@@ -32,6 +32,48 @@ pub enum BackendKind {
     External,
 }
 
+/// Listing-freshness contract (DF-WARPFS-124, rework direction): can the
+/// driver PROVE that a directory listing reflects the store's current state?
+///
+/// Detecting a new remote key through a cache-fronted listing is provably
+/// impossible over plain ListObjectsV2 behind `rclone serve s3
+/// --dir-cache-time …` (the dir-cache TTL bounds every enumeration, and
+/// per-key HEAD is TTL-bound too), so the honest contract is DISCLOSURE: a
+/// driver that cannot prove listing currency says so, and the sync surface
+/// names the staleness in its plan output instead of exiting 0 silent with
+/// "0 to transfer".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListingFreshness {
+    /// The driver's listing IS the store's current state (e.g. the local
+    /// filesystem driver walking a real directory). Nothing to disclose.
+    Current,
+    /// Listing currency is unprovable: the listing may be a cached snapshot
+    /// (rclone serve's dir-cache, an eventual-consistency store), so keys
+    /// created/changed after the snapshot may stay invisible until the cache
+    /// expires. `max_ttl_secs` is a known upper bound on the staleness
+    /// window, when the driver can know one — the S3 driver cannot know a
+    /// server-side dir-cache TTL from ListObjectsV2, so it reports `None`.
+    CacheBound { max_ttl_secs: Option<u64> },
+}
+
+impl ListingFreshness {
+    /// The user-facing staleness annotation for sync plan output; `None`
+    /// when the listing is provably current (nothing to disclose).
+    pub fn staleness_note(&self) -> Option<String> {
+        match self {
+            ListingFreshness::Current => None,
+            ListingFreshness::CacheBound { max_ttl_secs } => {
+                let ttl = max_ttl_secs
+                    .map(|s| format!(" (dir-cache TTL up to {s}s)"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "note: remote listing may be cache-bound{ttl}; keys changed after the cached listing may be missed until TTL expiry"
+                ))
+            }
+        }
+    }
+}
+
 /// Sync modes (spec §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -174,6 +216,16 @@ pub trait Backend: Send + Sync {
         self.walk(prefix)
     }
 
+    /// Whether this driver can PROVE its listing reflects the store's
+    /// current state (DF-WARPFS-124, staleness contract). The default is the
+    /// honest `CacheBound`: a driver that does not declare otherwise cannot
+    /// prove currency, so the sync surface discloses the staleness. Only a
+    /// driver whose listing is definitionally the store's current state
+    /// (plain filesystem) overrides to [`ListingFreshness::Current`].
+    fn listing_freshness(&self) -> ListingFreshness {
+        ListingFreshness::CacheBound { max_ttl_secs: None }
+    }
+
     /// The endpoint this backend resolves to, for plan-header disclosure
     /// (DF-WARPFS-12). Only S3 talks to a configurable endpoint; every other
     /// driver runs locally or via an external CLI with its own config.
@@ -242,6 +294,13 @@ impl Backend for LocalDriver {
 
     fn name(&self) -> &str {
         "local"
+    }
+
+    /// Plain filesystem: `walk` reads the real directory tree, so the
+    /// listing IS the store's current state (DF-WARPFS-124) — nothing to
+    /// disclose, the sync plan stays annotation-free.
+    fn listing_freshness(&self) -> ListingFreshness {
+        ListingFreshness::Current
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<BackendEntry>, BackendError> {
