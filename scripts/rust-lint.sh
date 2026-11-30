@@ -87,7 +87,7 @@ echo "rust-lint: CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
 # Internal budget stays below guards.test_timeout so cargo's own diagnostics,
 # not the guard's generic timeout note, reach the reader. A kill here is
 # exit 124 -> guard FAIL (fail-closed, never a silent pass).
-TIMEOUT="${RUST_LINT_TIMEOUT:-240}"
+TIMEOUT="${RUST_LINT_TIMEOUT:-600}"
 # The rust-analyzer proof is a single --version spawn: bounded tightly so a
 # hung binary blocks a commit loudly and briefly instead of burning the guard's
 # whole budget. Kill => exit 5 (fail-closed).
@@ -95,6 +95,26 @@ RA_TIMEOUT="${RUST_ANALYZER_TIMEOUT:-60}"
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
+
+# DF-WARPFS-188: scope-aware skip. Board-only commits (tasks.jsonl /
+# events.jsonl bookkeeping, no Rust surface) paid the full workspace clippy
+# price — 10-20 minutes cold on the shared target cache, twice killed at the
+# internal budget under concurrent builds (measured 2026-11-30, loadavg 57).
+# Grading paperwork with the code gate is pure lost capacity. Skip ONLY when
+# the worktree has LOCAL changes and none touch the Rust surface: a clean
+# tree (guards.test_on_clean full-tree runs) and any diff containing Rust
+# files always lint. The skip prints an explicit machine-readable line —
+# a visible skip, never a silent pass.
+if [ -n "$(git status --porcelain)" ]; then
+    rust_changed="$(
+        { git diff --cached --name-only; git diff --name-only; } |
+            grep -E '(^|/)([^/]*\.rs|Cargo\.toml|Cargo\.lock|build\.rs)$' || true
+    )"
+    if [ -z "$rust_changed" ]; then
+        echo "rust-lint: skipped: no rust changes in the graded diff (board-only commit; DF-WARPFS-188)"
+        exit 0
+    fi
+fi
 
 # Fail loud when the toolchain is absent: "tool not found -> clean" is the
 # false-green class this gate removes.
