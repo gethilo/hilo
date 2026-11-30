@@ -9,4 +9,5 @@ pub mod error;
 pub mod http;
 pub mod rate_limiter;
 pub mod server;
+pub mod telemetry;
 pub mod tools;

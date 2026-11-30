@@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::{McpError, McpResult};
 use crate::rate_limiter::{RateLimiter, BACKPRESSURE_WARNING};
+use crate::telemetry;
 use crate::tools;
 
 /// The process-wide rate limiter, shared by the stdio loop ([`run`]) and
@@ -290,7 +291,15 @@ pub fn handle_request(line: &str) -> McpResult<Option<serde_json::Value>> {
                 .cloned()
                 .unwrap_or(serde_json::json!({}));
 
-            let tool_result = tools::call_tool(tool_name, &arguments)?;
+            // DF-WARPFS-187: every stdio tool invocation lands one
+            // per-invocation record in the project's telemetry ledger, verb
+            // prefixed `mcp.` — the same record schema the CLI verbs append,
+            // so the value report sees both surfaces in one table. The
+            // append is best-effort (telemetry never breaks the answer).
+            let tool_result =
+                telemetry::call_telemetrized(&telemetry::telemetry_root(), tool_name, || {
+                    tools::call_tool(tool_name, &arguments)
+                })?;
 
             Ok(serde_json::json!({
                 "content": [{
