@@ -1,6 +1,6 @@
 # MCP Tools
 
-Hilo exposes 18 tools via JSON-RPC. Agents query the
+Hilo exposes 20 tools via JSON-RPC. Agents query the
 dependency graph and metadata without reading files.
 
 ## Tool List

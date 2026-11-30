@@ -9,7 +9,7 @@ category: software-development
 
 Hilo pre-computes a dependency graph for a codebase and answers structural
 questions (blast radius, importers, coverage, classification) without file
-reads — via CLI, MCP (18 tools), or FUSE xattrs. Rust workspace at repo
+reads — via CLI, MCP (20 tools), or FUSE xattrs. Rust workspace at repo
 root; binary is `hilo` (not `hilo-cli`).
 
 ## Fresh-machine no-sudo install (run 35, 2026-10-10, PROVEN on a bare Debian 13 agent)
@@ -38,7 +38,7 @@ cp target/release/hilo ~/.cargo/bin/hilo
 
 Hilo pre-computes a dependency graph for a codebase and answers structural
 questions (blast radius, importers, coverage, classification) without file
-reads — via CLI, MCP (18 tools), or FUSE xattrs. Rust workspace at repo
+reads — via CLI, MCP (20 tools), or FUSE xattrs. Rust workspace at repo
 root; binary is `hilo` (not `hilo-cli`).
 
 ## Setup (any repo)
@@ -183,7 +183,7 @@ directory** (hilo.py:449-451), so the copy is the whole trick. Verified calls:
    GAP-067 fixed) — previously it silently wrote a garbage xattr.
 3. **`hilo serve --mcp` is NDJSON** (one JSON-RPC message per line).
    LSP Content-Length framing → `-32700 Parse error`. stdout is pure
-   JSON (18 tools); tracing goes to stderr.
+   JSON (20 tools); tracing goes to stderr.
 4. **`hilo init` without `.git/` is fine** (skips hooks with a warning),
    but `hilo serve --mcp` requires `hilo init` in that project first.
 5. **HOME graphs are refused** without `--allow-home` (vendor/HOME guard,
@@ -216,7 +216,7 @@ printf '%s\n%s\n' \
  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | hilo serve --mcp
 ```
 
-18 tools; `vfs_graph_impact` with a `pkg:`/`local:` dialect path works,
+20 tools; `vfs_graph_impact` with a `pkg:`/`local:` dialect path works,
 file paths on Go/Python/TS currently return `{"total":0}` without an
 error flag — same trap as the CLI.
 
@@ -407,7 +407,7 @@ it. Still missing: a checked-in example `.wasm` and a CLI section in
 
 **`hilo serve --mcp` no longer refuses to run outside a project** (the
 cli-reference.md claim is false at 0.3.0): it starts anywhere and serves all
-18 tools over an empty graph, so a mis-rooted server answers every structural
+20 tools over an empty graph, so a mis-rooted server answers every structural
 question with zeros instead of an error. Pin the server's CWD to an
 initialized project yourself, and treat empty graph answers as suspect until
 `hilo graph stats` in the same directory shows edges.

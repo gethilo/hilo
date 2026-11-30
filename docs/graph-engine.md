@@ -451,7 +451,7 @@ follows).
   ],
   "census": [
     { "kind": "mcp_tool", "detected": 18, "expected": 18,
-      "rule": "hilo_mcp::tools::list_tools() registry (18 tools)" }
+      "rule": "hilo_mcp::tools::list_tools() registry (20 tools)" }
   ]
 }
 ```
