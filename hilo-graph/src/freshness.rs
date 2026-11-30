@@ -228,6 +228,24 @@ pub fn check_query_staleness(project_dir: &Path) -> Option<StaleReason> {
     }
 }
 
+/// DF-WARPFS-183: does the ledger's built-at HEAD match the current HEAD?
+///
+/// This is the incremental warm's admission test: when the answer is
+/// `Some(true)`, a single `git status` call can classify every change since
+/// the graph was built, so warm re-parses only the dirty set. `Some(false)`
+/// means HEAD moved (the pull case) — warm must fall back to a full
+/// rebuild, because the parse cache is keyed by mtime and a pull preserves
+/// mtimes. `None` means freshness is undecidable (not a git repo, git
+/// unavailable, unborn HEAD) — the caller uses the hash-confirm fallback
+/// instead of the git-native dirty set.
+#[must_use]
+pub fn built_at_head_matches(project_dir: &Path) -> Option<bool> {
+    let head = git_head(project_dir)?;
+    let graph_dir = project_dir.join(".vfs").join("graph");
+    let state = FreshnessState::load(&graph_dir);
+    Some(state.last_warm_head.as_ref() == Some(&head))
+}
+
 /// Stamp the ledger with the project's current HEAD after a completed warm.
 ///
 /// Called on both warm exits (full write and "all cached" fast path) so the
@@ -457,6 +475,46 @@ mod tests {
     fn check_staleness_none_outside_git_repo() {
         let dir = plain_project();
         assert_eq!(check_staleness(dir.path()), None);
+    }
+
+    #[test]
+    fn built_at_head_matches_roundtrip() {
+        let (dir, _head) = git_project();
+        assert_eq!(
+            built_at_head_matches(dir.path()),
+            Some(false),
+            "no ledger stamp yet: not admitted"
+        );
+        stamp_after_warm(dir.path()).unwrap();
+        assert_eq!(built_at_head_matches(dir.path()), Some(true));
+    }
+
+    #[test]
+    fn built_at_head_matches_false_when_head_moved() {
+        let (dir, _head) = git_project();
+        stamp_after_warm(dir.path()).unwrap();
+        // Amend the single commit: HEAD moved since the warm stamped.
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args([
+                "commit",
+                "--quiet",
+                "--amend",
+                "--allow-empty",
+                "-m",
+                "moved",
+            ])
+            .output()
+            .expect("git must be available for freshness tests");
+        assert!(out.status.success());
+        assert_eq!(built_at_head_matches(dir.path()), Some(false));
+    }
+
+    #[test]
+    fn built_at_head_matches_none_outside_repo() {
+        let dir = plain_project();
+        assert_eq!(built_at_head_matches(dir.path()), None);
     }
 
     #[test]

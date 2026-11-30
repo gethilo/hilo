@@ -46,6 +46,9 @@ hilo_metadata = { path = "../hilo-metadata" }
 # COV-1: content-derived surface_id — sha256 of kind+owner_file+owner_symbol.
 # Already in the workspace lock via hilo-cli, so this adds no new crate.
 sha2 = "0.10"
+# DF-WARPFS-183: content-confirm hash for the non-git incremental warm
+# fallback (hash-first directive: stat pass first, blake3 only candidates).
+blake3 = "1"
 tree-sitter-nim = { git = "https://github.com/alaviss/tree-sitter-nim", version = "0.6.2" }
 
 [dev-dependencies]
