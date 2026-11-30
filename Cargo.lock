@@ -2380,7 +2380,6 @@ name = "hilo_permissions"
 version = "0.4.1"
 dependencies = [
  "glob",
- "serde",
  "tempfile",
  "thiserror 2.0.19",
 ]

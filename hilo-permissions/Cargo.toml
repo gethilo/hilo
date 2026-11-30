@@ -8,7 +8,6 @@ description = "Hilo permission enforcement — glob-based path matching with mod
 
 [dependencies]
 glob = "0.3"
-serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [dev-dependencies]
