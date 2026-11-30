@@ -5557,3 +5557,207 @@ fn df_warpfs_181_readonly_telemetry_preserves_exit_and_stdout() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ───────────────── DF-WARPFS-182: hilo value report ─────────────────
+
+/// Seed a telemetry ledger with the acceptance's four signal classes plus
+/// deterministic usage records, all timestamped `now` so they fall inside
+/// every `--window`. The numbers are chosen so every expected figure the
+/// acceptance names is a clean, assertable value:
+///
+/// - graph.impact: 3 calls, durations {20,60,40} → median 40ms; one stale
+///   answer → 33%; consulted rows {exact 6, guessed 4, unresolved 2} →
+///   guessed-or-unresolved share 6/12 = 50%; one parity check that
+///   MISMATCHED → parity-verified rate 0%.
+/// - graph.warm: zero usage records, one retraction (an edge warm had
+///   served in an earlier answer and now removed).
+/// - graph.related: 1 call, 10ms, all exact, no signals.
+fn seed_value_ledger(dir: &std::path::Path) {
+    let graph = dir.join(".vfs").join("graph");
+    fs::create_dir_all(&graph).expect("failed to create the graph dir");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock moved backwards")
+        .as_millis() as u64;
+    let usage = |verb: &str,
+                 duration_ms: u64,
+                 freshness: &str,
+                 mix: serde_json::Value,
+                 unresolved: u64,
+                 shape: &str| {
+        serde_json::json!({
+            "version": 1,
+            "verb": verb,
+            "duration_ms": duration_ms,
+            "resolution_class": mix,
+            "unresolved_count": unresolved,
+            "freshness_state": freshness,
+            "answer_shape": shape,
+            "ts_ms": now_ms,
+        })
+    };
+    let exact4 = serde_json::json!({"exact_file": 4, "package": 0, "guessed": 0, "unresolved": 0});
+    let lines = vec![
+        usage(
+            "graph.impact",
+            20,
+            "fresh",
+            exact4.clone(),
+            0,
+            "dependents:2",
+        ),
+        // The stale answer: served while the DF-WARPFS-168 guard said stale.
+        usage(
+            "graph.impact",
+            60,
+            "stale",
+            serde_json::json!({"exact_file": 0, "package": 0, "guessed": 4, "unresolved": 0}),
+            0,
+            "dependents:1",
+        ),
+        // An answer that consulted unresolved edges.
+        usage(
+            "graph.impact",
+            40,
+            "fresh",
+            serde_json::json!({"exact_file": 2, "package": 0, "guessed": 0, "unresolved": 2}),
+            2,
+            "dependents:3",
+        ),
+        usage("graph.related", 10, "fresh", exact4, 0, "edges:1"),
+        // The retraction: warm removed an edge it had served earlier.
+        serde_json::json!({
+            "type": "retraction",
+            "verb": "graph.warm",
+            "ts_ms": now_ms,
+            "edges": ["src/a.rs -> src/b.rs"],
+        }),
+        // The parity feed: a worker's grep verification MISMATCHED.
+        serde_json::json!({
+            "type": "parity",
+            "verb": "graph.impact",
+            "ts_ms": now_ms,
+            "verifier": "worker-grep",
+            "expected": "dependents:2",
+            "actual": "dependents:3",
+            "match": false,
+        }),
+    ];
+    let body: String = lines
+        .into_iter()
+        .map(|l| serde_json::to_string(&l).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(graph.join("telemetry.jsonl"), body + "\n")
+        .expect("failed to seed the telemetry ledger");
+}
+
+/// AC1: seeded ledger → the report prints the exact calls, median duration,
+/// stale share, guessed/unresolved share, parity-verified rate, retractions,
+/// and a verdict for the 7-day window.
+#[test]
+fn df_warpfs_182_value_report_seeded_ledger_numbers_and_verdict() {
+    let dir = unique_tempdir("dfwarpfs182-report");
+    init_project(&dir);
+    seed_value_ledger(&dir);
+
+    let out = run_hilo_ok(&dir, &["value", "report"]);
+
+    // Verdict: retraction rate 1/4 = 25% > 10% → damage-suspect.
+    assert!(
+        out.contains("verdict: damage-suspect"),
+        "retraction rate 25% > 10% must read damage-suspect:\n{out}"
+    );
+
+    let impact = out
+        .lines()
+        .find(|l| l.starts_with("graph.impact"))
+        .expect("impact row in report");
+    assert!(impact.contains("calls=3"), "{impact}");
+    assert!(impact.contains("median=40ms"), "{impact}");
+    assert!(impact.contains("stale=33%"), "{impact}");
+    assert!(impact.contains("guessed_or_unresolved=50%"), "{impact}");
+    assert!(impact.contains("parity=0%"), "{impact}");
+    assert!(impact.contains("retractions=0"), "{impact}");
+
+    let warm = out
+        .lines()
+        .find(|l| l.starts_with("graph.warm"))
+        .expect("warm row in report");
+    assert!(warm.contains("calls=0"), "{warm}");
+    assert!(warm.contains("retractions=1"), "{warm}");
+
+    let related = out
+        .lines()
+        .find(|l| l.starts_with("graph.related"))
+        .expect("related row in report");
+    assert!(related.contains("calls=1"), "{related}");
+    assert!(related.contains("median=10ms"), "{related}");
+
+    // The verdict must be self-describing: thresholds printed in the footer.
+    assert!(out.contains("retraction rate > 10%"), "{out}");
+    assert!(out.contains("stale share > 50%"), "{out}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// AC2: an empty ledger → the explicit no-data verdict (NOT zeros as
+/// success), with the command still exiting 0.
+#[test]
+fn df_warpfs_182_value_report_empty_ledger_no_data_verdict() {
+    let dir = unique_tempdir("dfwarpfs182-empty");
+    init_project(&dir);
+    // No telemetry.jsonl at all: the ledger was never written.
+
+    let out = run_hilo_ok(&dir, &["value", "report"]);
+
+    assert!(out.contains("verdict: no-data"), "{out}");
+    assert!(
+        !out.contains("verdict: value-positive") && !out.contains("verdict: neutral"),
+        "an empty ledger must not read as success: {out}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// AC3: the report reads ONLY the telemetry ledger (and its retraction and
+/// parity records) — with session logs present the answer is identical to
+/// the answer with them absent.
+#[test]
+fn df_warpfs_182_value_report_reads_only_the_ledger() {
+    let dir = unique_tempdir("dfwarpfs182-only-ledger");
+    init_project(&dir);
+    seed_value_ledger(&dir);
+
+    // Decoy session logs, shaped like the scrapes the pre-telemetry workflow
+    // used: if the report reads them, removing them changes the answer.
+    let sessions = dir.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join("session-1.jsonl"),
+        "{\"role\":\"assistant\",\"content\":\"hilo graph impact answered dependents:2\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".claude-history"),
+        "grep-verified dependents:2 match=true\n",
+    )
+    .unwrap();
+
+    let with_decoys = run_hilo_ok(&dir, &["value", "report"]);
+    fs::remove_dir_all(&sessions).unwrap();
+    fs::remove_file(dir.join(".claude-history")).unwrap();
+    let without_decoys = run_hilo_ok(&dir, &["value", "report"]);
+
+    assert_eq!(
+        with_decoys, without_decoys,
+        "the report must read ONLY the telemetry ledger"
+    );
+    assert!(!with_decoys.is_empty(), "the report must not be empty");
+    assert!(
+        with_decoys.contains("verdict: damage-suspect"),
+        "{with_decoys}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

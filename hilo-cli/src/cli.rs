@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 use crate::commands::plugin::PluginCommand;
 use crate::commands::{
     audit, backend, classify, coverage_links, graph, ignore, init, meta, mount, plugin, rollup,
-    sandbox, serve, surfaces, telemetry, test_classes, wiring, workspace,
+    sandbox, serve, surfaces, telemetry, test_classes, value, wiring, workspace,
 };
 use crate::sync_direction;
 
@@ -72,6 +72,10 @@ enum Commands {
     /// Load and manage wasm plugins.
     #[command(subcommand)]
     Plugin(PluginCommand),
+    /// Answer "is hilo providing value, or chasing damage?" from the
+    /// project's telemetry ledger (DF-WARPFS-182).
+    #[command(subcommand)]
+    Value(value::ValueCommand),
 }
 
 #[derive(clap::Args)]
@@ -843,5 +847,9 @@ pub fn run() -> anyhow::Result<()> {
         Commands::Ignore(ignore::IgnoreCommand::Check(args)) => ignore::run_ignore_check(args),
         Commands::Plugin(PluginCommand::Load(args)) => plugin::run_plugin_load(&args.wasm_path),
         Commands::Plugin(PluginCommand::List) => plugin::run_plugin_list(),
+        // DF-WARPFS-182: the value report is a pure READER of the telemetry
+        // ledger — it deliberately appends nothing, so a report invocation
+        // never pollutes the data it reports on.
+        Commands::Value(value::ValueCommand::Report { window }) => value::run_report(&window),
     }
 }

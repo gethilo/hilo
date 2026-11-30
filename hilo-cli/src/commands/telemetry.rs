@@ -138,6 +138,9 @@ where
         unresolved_count,
         freshness_state: freshness.to_string(),
         answer_shape,
+        // DF-WARPFS-182: timestamp every record so the value report can
+        // bucket them by week and window.
+        ts_ms: Some(graph_telemetry::now_ms()),
     };
     if let Err(err) = graph_telemetry::append_record(project_root, &record) {
         if std::env::var_os("HILO_TELEMETRY_DEBUG").is_some() {

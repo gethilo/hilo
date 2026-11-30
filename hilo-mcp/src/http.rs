@@ -309,6 +309,9 @@ mod tests {
                     hilo_graph::telemetry::FRESHNESS_FRESH.to_string()
                 },
                 answer_shape: "edges:1".to_string(),
+                // The /metrics aggregation ignores timestamps; the test
+                // records are undated 181-era shapes.
+                ts_ms: None,
             };
             hilo_graph::telemetry::append_record(dir.path(), &record).unwrap();
         }

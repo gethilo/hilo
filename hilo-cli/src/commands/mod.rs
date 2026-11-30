@@ -18,6 +18,7 @@ pub mod serve;
 pub mod surfaces;
 pub mod telemetry;
 pub mod test_classes;
+pub mod value;
 pub mod wiring;
 #[cfg(test)]
 mod wiring_fixture;

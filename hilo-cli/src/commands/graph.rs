@@ -1362,6 +1362,22 @@ pub fn run_warm_in(
             prune.rows_before,
             prune.rows_after
         );
+        // DF-WARPFS-182: every pruned edge is a RETRACTION — warm served it
+        // in an earlier answer and the tree just proved it wrong. Record it
+        // in the same ledger the value report aggregates. Best-effort with
+        // run_telemetrized's own error posture: a telemetry failure never
+        // changes warm's exit code or stdout (only HILO_TELEMETRY_DEBUG
+        // surfaces it on stderr).
+        let removed: Vec<String> = prune
+            .removed
+            .iter()
+            .map(|edge| format!("{} -> {}", edge.from, edge.to))
+            .collect();
+        if let Err(err) = hilo_graph::telemetry::append_retraction(cwd, "graph.warm", &removed) {
+            if std::env::var_os("HILO_TELEMETRY_DEBUG").is_some() {
+                eprintln!("warning: telemetry append failed: {err}");
+            }
+        }
     }
 
     // DF-WARPFS-181: classify the edges this warm would serve, and record

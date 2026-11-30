@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +42,15 @@ pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
 pub const FRESHNESS_FRESH: &str = "fresh";
 pub const FRESHNESS_STALE: &str = "stale";
 pub const FRESHNESS_UNKNOWN: &str = "unknown";
+
+/// The `type` tag of a retraction record (DF-WARPFS-182): warm's prune pass
+/// removed edges it had served in an earlier answer — a wrong link that was
+/// live for a while. Usage records carry no `type` tag; their absence is the
+/// usage marker itself, so readers never misread a foreign record.
+pub const RECORD_TYPE_RETRACTION: &str = "retraction";
+/// The `type` tag of a parity record (DF-WARPFS-182): an external verifier's
+/// grep-check of a served answer (`verifier`, `expected`, `actual`, `match`).
+pub const RECORD_TYPE_PARITY: &str = "parity";
 
 /// Path of the telemetry ledger for a project root.
 #[must_use]
@@ -164,6 +174,73 @@ pub struct TelemetryRecord {
     /// `edges:N` / `no_edges` / `summary` / `json_report` / `text_report` /
     /// `error`.
     pub answer_shape: String,
+    /// Epoch milliseconds when the invocation was recorded, so the
+    /// DF-WARPFS-182 value report can bucket records by week and window.
+    /// Optional and absent on DF-WARPFS-181-era records (which are undated):
+    /// the report keeps undated records rather than silently dropping data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_ms: Option<u64>,
+}
+
+/// One retraction record: warm's prune pass removed edges it had SERVED in
+/// an earlier answer — a wrong link that was live until the reconcile found
+/// it (DF-WARPFS-182). The value report counts these as damage signals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetractionRecord {
+    /// Always [`RECORD_TYPE_RETRACTION`].
+    #[serde(rename = "type")]
+    pub record_type: String,
+    /// The verb that did the removing (the `graph.warm` prune pass).
+    pub verb: String,
+    /// Epoch milliseconds when the edges were removed.
+    pub ts_ms: u64,
+    /// The removed edge identities, one `from -> to` string per edge.
+    pub edges: Vec<String>,
+}
+
+/// One parity record: an external verifier's check of a served answer
+/// (DF-WARPFS-182). Workers grep-verify impact answers and feed the result
+/// back so the value report can quote a parity-verified rate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParityRecord {
+    /// Always [`RECORD_TYPE_PARITY`].
+    #[serde(rename = "type")]
+    pub record_type: String,
+    /// The verb whose answer was verified.
+    pub verb: String,
+    /// Epoch milliseconds when the verification ran.
+    pub ts_ms: u64,
+    /// Who verified (a free-form identifier, e.g. `worker-grep`).
+    pub verifier: String,
+    /// The expected text the verifier looked for.
+    pub expected: String,
+    /// What the answer actually contained.
+    pub actual: String,
+    /// Whether the verification matched (`match` on the wire).
+    #[serde(rename = "match")]
+    pub matched: bool,
+}
+
+/// Every record shape the ledger carries, after tolerant parsing
+/// ([`read_ledger`]). Unknown or malformed lines are skipped by the reader —
+/// one bad line never takes down a report, matching [`aggregate`]'s posture.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LedgerRecord {
+    /// A per-invocation usage record ([`TelemetryRecord`]).
+    Usage(TelemetryRecord),
+    /// A retraction emitted by warm's prune pass.
+    Retraction(RetractionRecord),
+    /// An external verifier's parity check.
+    Parity(ParityRecord),
+}
+
+/// Epoch milliseconds now.
+#[must_use]
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Append one record to `<root>/.vfs/graph/telemetry.jsonl`.
@@ -177,6 +254,14 @@ pub struct TelemetryRecord {
 /// Any filesystem or serialization error, for the caller to treat as
 /// best-effort.
 pub fn append_record(project_root: &Path, record: &TelemetryRecord) -> std::io::Result<()> {
+    append_line(project_root, record)
+}
+
+/// Append one arbitrary serializable record as a JSONL line — the shared
+/// body of [`append_record`], [`append_retraction`], and [`append_parity`].
+/// Same contract: the graph directory is NOT created here; errors are for
+/// the caller to treat as best-effort.
+fn append_line<T: serde::Serialize>(project_root: &Path, record: &T) -> std::io::Result<()> {
     let path = telemetry_path(project_root);
     let mut file = std::fs::OpenOptions::new()
         .append(true)
@@ -185,6 +270,97 @@ pub fn append_record(project_root: &Path, record: &TelemetryRecord) -> std::io::
     serde_json::to_writer(&mut file, record)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     file.write_all(b"\n")
+}
+
+/// Append one retraction record (DF-WARPFS-182): `edges` are the identities
+/// warm's prune pass removed, timestamped now. Best-effort — see
+/// [`append_record`].
+///
+/// # Errors
+/// Any filesystem or serialization error, for the caller to treat as
+/// best-effort.
+pub fn append_retraction(project_root: &Path, verb: &str, edges: &[String]) -> std::io::Result<()> {
+    append_line(
+        project_root,
+        &RetractionRecord {
+            record_type: RECORD_TYPE_RETRACTION.to_string(),
+            verb: verb.to_string(),
+            ts_ms: now_ms(),
+            edges: edges.to_vec(),
+        },
+    )
+}
+
+/// Append one parity record (DF-WARPFS-182): an external verifier's check of
+/// a served answer, timestamped now. Best-effort — see [`append_record`].
+///
+/// # Errors
+/// Any filesystem or serialization error, for the caller to treat as
+/// best-effort.
+pub fn append_parity(
+    project_root: &Path,
+    verb: &str,
+    verifier: &str,
+    expected: &str,
+    actual: &str,
+    matched: bool,
+) -> std::io::Result<()> {
+    append_line(
+        project_root,
+        &ParityRecord {
+            record_type: RECORD_TYPE_PARITY.to_string(),
+            verb: verb.to_string(),
+            ts_ms: now_ms(),
+            verifier: verifier.to_string(),
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+            matched,
+        },
+    )
+}
+
+/// Read the ledger at `path` into typed records, tolerantly.
+///
+/// Missing file → empty vec. Every line is parsed on its own: a malformed
+/// line, an unknown `type` tag, or a usage record that fails to deserialize
+/// is skipped — never a failure for the reader. Usage records are
+/// type-tagged by ABSENCE (`version` + verb + duration), retraction and
+/// parity records by their `type` tag, so foreign future record types the
+/// report does not understand are skipped rather than miscounted.
+#[must_use]
+pub fn read_ledger(path: &Path) -> Vec<LedgerRecord> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some(RECORD_TYPE_RETRACTION) => {
+                if let Ok(record) = serde_json::from_value::<RetractionRecord>(value) {
+                    out.push(LedgerRecord::Retraction(record));
+                }
+            }
+            Some(RECORD_TYPE_PARITY) => {
+                if let Ok(record) = serde_json::from_value::<ParityRecord>(value) {
+                    out.push(LedgerRecord::Parity(record));
+                }
+            }
+            _ => {
+                if let Ok(record) = serde_json::from_value::<TelemetryRecord>(value) {
+                    if record.version == TELEMETRY_SCHEMA_VERSION {
+                        out.push(LedgerRecord::Usage(record));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The per-verb counters `/metrics` serves, aggregated over the whole ledger.
@@ -386,6 +562,7 @@ mod tests {
             unresolved_count: 1,
             freshness_state: FRESHNESS_FRESH.to_string(),
             answer_shape: "dependents:2".to_string(),
+            ts_ms: None,
         };
         append_record(dir.path(), &record).unwrap();
         append_record(dir.path(), &record).unwrap();
@@ -413,6 +590,7 @@ mod tests {
             unresolved_count: 0,
             freshness_state: FRESHNESS_STALE.to_string(),
             answer_shape: "edges:1".to_string(),
+            ts_ms: None,
         };
         std::fs::write(
             &path,
@@ -452,6 +630,7 @@ mod tests {
             unresolved_count: 0,
             freshness_state: FRESHNESS_UNKNOWN.to_string(),
             answer_shape: "summary".to_string(),
+            ts_ms: None,
         };
         // `.vfs/graph/` does not exist: the append must fail (the caller
         // skips), never scatter `.vfs` state into a non-project tree.
@@ -481,6 +660,7 @@ mod tests {
             unresolved_count: 0,
             freshness_state: FRESHNESS_UNKNOWN.to_string(),
             answer_shape: "edges:0".to_string(),
+            ts_ms: None,
         };
         let result = append_record(dir.path(), &record);
         // Restore before the tempdir cleanup so removal cannot wedge.
@@ -500,5 +680,122 @@ mod tests {
     fn freshness_state_unknown_outside_git() {
         let dir = outside_repo_tempdir();
         assert_eq!(freshness_state(dir.path()), FRESHNESS_UNKNOWN);
+    }
+
+    // ───────────────── DF-WARPFS-182: ledger record types + reader ─────────
+
+    #[test]
+    fn retraction_and_parity_append_then_read_back() {
+        let dir = outside_repo_tempdir();
+        let graph = dir.path().join(".vfs").join("graph");
+        std::fs::create_dir_all(&graph).unwrap();
+        append_retraction(
+            dir.path(),
+            "graph.warm",
+            &["src/a.rs -> src/b.rs".to_string()],
+        )
+        .unwrap();
+        append_parity(
+            dir.path(),
+            "graph.impact",
+            "worker-grep",
+            "dependents:2",
+            "dependents:3",
+            false,
+        )
+        .unwrap();
+
+        let records = read_ledger(&telemetry_path(dir.path()));
+        assert_eq!(records.len(), 2);
+        match &records[0] {
+            LedgerRecord::Retraction(r) => {
+                assert_eq!(r.record_type, RECORD_TYPE_RETRACTION);
+                assert_eq!(r.verb, "graph.warm");
+                assert_eq!(r.edges, vec!["src/a.rs -> src/b.rs"]);
+                assert!(r.ts_ms > 0, "retraction must be timestamped");
+            }
+            other => panic!("expected a retraction record, got {other:?}"),
+        }
+        match &records[1] {
+            LedgerRecord::Parity(p) => {
+                assert_eq!(p.record_type, RECORD_TYPE_PARITY);
+                assert_eq!(p.verb, "graph.impact");
+                assert_eq!(p.verifier, "worker-grep");
+                assert!(!p.matched);
+            }
+            other => panic!("expected a parity record, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_ledger_is_tolerant_to_malformed_and_foreign_records() {
+        let dir = outside_repo_tempdir();
+        let graph = dir.path().join(".vfs").join("graph");
+        std::fs::create_dir_all(&graph).unwrap();
+        let usage = TelemetryRecord {
+            version: TELEMETRY_SCHEMA_VERSION,
+            verb: "graph.related".to_string(),
+            duration_ms: 7,
+            resolution_class: ResolutionMix::single(ResolutionClass::Guessed, 1),
+            unresolved_count: 0,
+            freshness_state: FRESHNESS_STALE.to_string(),
+            answer_shape: "edges:1".to_string(),
+            ts_ms: Some(1_700_000_000_000),
+        };
+        std::fs::write(
+            telemetry_path(dir.path()),
+            format!(
+                "{}\nnot json at all\n{}\n{}\n{}\n",
+                serde_json::to_string(&usage).unwrap(),
+                r#"{"type":"retraction","verb":"graph.warm","ts_ms":1,"edges":["a -> b"]}"#,
+                // A foreign record type must be skipped, not miscounted.
+                r#"{"type":"vaporware","verb":"graph.warm","ts_ms":2}"#,
+                // A usage record of a foreign schema version must be skipped.
+                r#"{"version":999,"verb":"graph.related","duration_ms":1,"resolution_class":{"exact_file":0,"package":0,"guessed":0,"unresolved":0},"unresolved_count":0,"freshness_state":"fresh","answer_shape":"edges:1"}"#
+            ),
+        )
+        .unwrap();
+
+        let records = read_ledger(&telemetry_path(dir.path()));
+        assert_eq!(records.len(), 2, "malformed + foreign types skipped");
+        assert!(matches!(records[0], LedgerRecord::Usage(_)));
+        assert!(matches!(records[1], LedgerRecord::Retraction(_)));
+    }
+
+    #[test]
+    fn usage_record_with_ts_roundtrips_and_old_shape_is_undated() {
+        let dir = outside_repo_tempdir();
+        let graph = dir.path().join(".vfs").join("graph");
+        std::fs::create_dir_all(&graph).unwrap();
+        let stamped = TelemetryRecord {
+            version: TELEMETRY_SCHEMA_VERSION,
+            verb: "graph.impact".to_string(),
+            duration_ms: 5,
+            resolution_class: ResolutionMix::default(),
+            unresolved_count: 0,
+            freshness_state: FRESHNESS_FRESH.to_string(),
+            answer_shape: "dependents:1".to_string(),
+            ts_ms: Some(1_700_000_000_000),
+        };
+        append_record(dir.path(), &stamped).unwrap();
+        let records = read_ledger(&telemetry_path(dir.path()));
+        let LedgerRecord::Usage(record) = &records[0] else {
+            panic!("expected usage record");
+        };
+        assert_eq!(record.ts_ms, Some(1_700_000_000_000));
+
+        // An 181-era record without ts_ms parses as undated (None) — the
+        // additive field must never strand old ledgers.
+        let path = telemetry_path(dir.path());
+        std::fs::write(
+            &path,
+            r#"{"version":1,"verb":"graph.impact","duration_ms":5,"resolution_class":{"exact_file":0,"package":0,"guessed":0,"unresolved":0},"unresolved_count":0,"freshness_state":"fresh","answer_shape":"dependents:1"}"#,
+        )
+        .unwrap();
+        let records = read_ledger(&path);
+        let LedgerRecord::Usage(record) = &records[0] else {
+            panic!("expected usage record");
+        };
+        assert_eq!(record.ts_ms, None, "old-shape record reads as undated");
     }
 }
