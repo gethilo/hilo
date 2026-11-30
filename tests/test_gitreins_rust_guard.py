@@ -244,6 +244,13 @@ class RustGuardTest(unittest.TestCase):
             self.assertIn("infrastructure unavailable", result.stdout)
             self.assertNotIn("clippy reported findings", result.stdout)
 
+    # ch:trace row=DF-WARPFS-188 spec=.coding-hermes/board/tasks.jsonl#DF-WARPFS-188 wave=warpfs-foreman-2026-11-30-17-20-36.json#rework test=tests/test_gitreins_rust_guard.py::RustGuardTest.test_untracked_rust_file_blocks_the_skip doc=none:no-document-change-in-scope-grep-found-no-docs-referencing-the-skip-line evidence=/home/kara/.hermes/cache/scratch/warpfs-188-acceptance-battery.log witness=.gitreins/logs/guard-20261130T183844.051094Z.log verdict=none:foreman-will-run-judge commit=none:worker-commit-pending
+    # Fix + contract pins for the scope-aware rust-lint skip: the skip's
+    # rust_changed set must include UNTRACKED rust files (git ls-files
+    # --others --exclude-standard) or a brand-new untracked .rs ships green
+    # past the gate (tier-2 judge FAIL, history ddcde6b7). Detection fix
+    # landed in dc70110; the skip line wording and fast-path semantics are
+    # pinned verbatim below.
     # ── DF-WARPFS-188 skip behavior: contract pins + regression arms ────────
     _SKIP_LINE = (
         "rust-lint: skipped: no rust changes in the graded diff "
