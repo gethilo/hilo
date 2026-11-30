@@ -121,11 +121,19 @@ hilo graph warm --language rust
 # Only parse files changed since the last warm (used by the post-commit hook)
 hilo graph warm --changed
 
-# Every completed warm stamps .vfs/graph/state.json with the git HEAD it saw;
-# a later warm that finds HEAD moved (e.g. after a pull) warns:
-#   warning: graph is out of date — git HEAD is <new> but the last graph warm
-#   ran at <old> — pull? run a full `hilo graph warm`
-# ...and the same warm rebuilds and re-stamps, clearing the warning.
+# Every completed warm stamps .vfs/graph/state.json with the git HEAD it saw.
+# A warm is INCREMENTAL by default (DF-WARPFS-183): one `git status
+# --porcelain` call classifies the change set and only dirty files re-parse;
+# adds/untracked and every (mtime, size) stat miss are confirmed with a
+# blake3 content hash first, so a touch-only change never re-parses.
+# When HEAD moved since the built-at stamp (e.g. after a pull — a case the
+# status cannot see, because a pull rewrites index and worktree together),
+# the same warm reconciles the committed diff instead:
+#   warning: git HEAD moved since the last warm (<old> -> <new>);
+#            reconciling the committed diff instead of a full rebuild
+#   incremental: 3 modified, 0 added, 1 deleted (git dirty set)
+#   incremental: 3 re-parse shard(s): Go=2, Python=1
+# See docs/incremental-warm.md for the full contract.
 
 # Allow HOME (or its canonical equivalent) as the project root — without
 # this flag `graph warm` refuses to walk the home directory

@@ -567,13 +567,27 @@ Every completed `hilo graph warm` records the git HEAD it observed in
 heals on the next warm). On every non-`--changed` warm, Hilo compares that
 record against the current HEAD:
 
-- **Same HEAD** — the graph is fresh; nothing is printed.
+- **Same HEAD** — the graph is fresh, and warm is **incremental**: ONE `git
+  status --porcelain` call classifies every change (added / modified /
+  deleted, `untracked-files=all`) and warm re-parses only the dirty set.
+  Tracked modifications re-parse outright; adds/untracked and every
+  (mtime, size) stat miss are confirmed with a blake3 content hash first,
+  so a touch-only change never re-parses. Outside a git repository the
+  same hash-confirm fallback runs on its own.
 - **HEAD moved** — the graph was built from older source, and warm prints
-  `warning: graph is out of date — ...` naming both HEADs, then heals: a full
-  warm rebuilds and re-stamps the ledger, so the warning clears on the next
-  run.
+  `warning: git HEAD moved since the last warm (… -> …)`, then reconciles
+  the committed diff (`git diff --name-status` between the built-at sha
+  and HEAD) instead of trusting the parse cache — this is the pull case,
+  where git status comes back clean while the content moved under the
+  graph, and the same file set a full rebuild would enumerate. A full
+  warm rebuild happens only when the built-at sha is unreadable.
 - **No git repository / git unavailable / no recorded HEAD yet** — freshness
-  is undecidable and the check stays silent; it never blocks a warm.
+  is undecidable; warm uses the (mtime, size) + blake3 content-confirm
+  fallback and never blocks.
+
+See [docs/incremental-warm.md](docs/incremental-warm.md) for the full
+incremental contract (re-resolution on file-list changes, prune on
+delete, and the delta symbol-index refresh).
 
 This closes the two-machine gap: machine A commits and pushes, machine B pulls
 (git preserves file mtimes, so a mtime-based `--changed` warm would skip every
