@@ -980,6 +980,8 @@ pub fn run_warm_in(
         exclusions.print();
         // GAP-065: vacuously closes the arithmetic (0 files discovered).
         CoverageReport::default().print();
+        // DF-WARPFS-181: every warm exit answers with the same summary shape.
+        crate::commands::telemetry::note_answer("summary");
         return Ok(());
     }
 
@@ -1361,6 +1363,17 @@ pub fn run_warm_in(
             prune.rows_after
         );
     }
+
+    // DF-WARPFS-181: classify the edges this warm would serve, and record
+    // the sources it could not resolve (parse-miss or unreadable) as the
+    // invocation's unresolved count. Inserted AFTER the prune so dropped
+    // rows are never counted as consulted.
+    for edge in &all_edges {
+        crate::commands::telemetry::note_edge(edge);
+    }
+    crate::commands::telemetry::note_unresolved(
+        coverage.parse_misses.len() + coverage.unreadable.len(),
+    );
     // PERF-002 fast path: full cache hit => edges identical => skip the
     // jsonl rewrite AND the DuckDB insert entirely (row-point INSERTs are
     // DuckDB's anti-pattern; the only zero-cost insert is no insert).
@@ -1416,6 +1429,8 @@ pub fn run_warm_in(
         println!("Discovered {n} edges across {m} files ({langs} languages) [all cached, graph unchanged]");
         exclusions.print();
         coverage.print();
+        // DF-WARPFS-181: same summary shape on the fast-path exit.
+        crate::commands::telemetry::note_answer("summary");
         // DF-WARPFS-43: refresh the ledger on the fast path too — stats
         // reconciles against it and must never read a stale accounting.
         // DF-WARPFS-83: stamp the freshness ledger on the fast path too, so
@@ -1501,6 +1516,8 @@ pub fn run_warm_in(
     println!("Discovered {n} edges across {m} files ({langs} languages)");
     exclusions.print();
     coverage.print();
+    // DF-WARPFS-181: same summary shape on the full-write exit.
+    crate::commands::telemetry::note_answer("summary");
     // DF-WARPFS-43: persist the accounting stats reconciles against.
     write_coverage_ledger(cwd, &coverage, total_files, unique_sources.len(), changed);
 
@@ -1587,6 +1604,22 @@ pub fn run_related(path: &str, relation: Option<&str>, direction: Option<&str>) 
         .related_or_parse(&path, relation, dir)
         .context("failed to query related edges")?;
 
+    // DF-WARPFS-181: record the resolution class of every row this answer
+    // consulted. A reverse query leans on each row's `from` endpoint (its
+    // `to` is the queried subject itself); a forward query leans on `to`.
+    let reverse = matches!(dir, hilo_graph::Direction::Reverse);
+    for edge in &edges {
+        let endpoint = if reverse {
+            edge.from.as_str()
+        } else {
+            edge.to.as_str()
+        };
+        crate::commands::telemetry::note_edge_class(
+            hilo_graph::telemetry::classify_endpoint(&edge.provenance, endpoint),
+            1,
+        );
+    }
+
     if edges.is_empty() {
         let label = match dir {
             hilo_graph::Direction::Forward => "outgoing",
@@ -1597,6 +1630,7 @@ pub fn run_related(path: &str, relation: Option<&str>, direction: Option<&str>) 
         } else {
             println!("No {label} edges for '{path}'.");
         }
+        crate::commands::telemetry::note_answer("no_edges");
         return Ok(());
     }
 
@@ -1659,6 +1693,9 @@ pub fn run_related(path: &str, relation: Option<&str>, direction: Option<&str>) 
             label
         );
     }
+
+    // DF-WARPFS-181: the answer's own shape — how many rows it printed.
+    crate::commands::telemetry::note_answer(format!("edges:{}", edges.len()));
 
     Ok(())
 }
@@ -1777,6 +1814,22 @@ pub fn run_impact(path: &str, max_depth: u32, format: Option<&str>, external: bo
             .context("failed to compute impact")?
     };
 
+    // DF-WARPFS-181: record the resolution class of every consulted row. The
+    // subject row is the query's anchor, not a consulted edge — skipped. A
+    // row without its own provenance is unproven, therefore guessed.
+    for file in &results {
+        if file.scope == hilo_graph::impact::SCOPE_SELF {
+            continue;
+        }
+        crate::commands::telemetry::note_edge_class(
+            hilo_graph::telemetry::classify_endpoint(
+                file.provenance.as_deref().unwrap_or(""),
+                &file.path,
+            ),
+            1,
+        );
+    }
+
     match format {
         Some("json") => {
             let result = ImpactResult {
@@ -1787,10 +1840,13 @@ pub fn run_impact(path: &str, max_depth: u32, format: Option<&str>, external: bo
             let json = hilo_graph::serde_json::to_string_pretty(&result)
                 .context("failed to serialize impact results as JSON")?;
             println!("{json}");
+            // DF-WARPFS-181: the JSON document is its own answer shape.
+            crate::commands::telemetry::note_answer("json");
         }
         _ => {
             if results.is_empty() {
                 println!("No dependents found for '{path}'.");
+                crate::commands::telemetry::note_answer("no_dependents");
             } else {
                 for file in &results {
                     let prov = file.provenance.as_deref().unwrap_or("ast_exact");
@@ -1829,6 +1885,9 @@ pub fn run_impact(path: &str, max_depth: u32, format: Option<&str>, external: bo
                     // note can never contradict them.
                     println!("{note}");
                 }
+                // DF-WARPFS-181: the answer's own shape — how many rows it
+                // printed (the subject row included, same as the output).
+                crate::commands::telemetry::note_answer(format!("dependents:{}", results.len()));
             }
         }
     }
@@ -1926,7 +1985,10 @@ fn duplicate_rows_note(raw: usize, distinct: usize) -> Option<String> {
 /// project with a cold or corrupt cache must not fall through to a usable cache
 /// belonging to an outer project. If there is no inner boundary, a subdirectory
 /// keeps the historical behavior of resolving to its containing project.
-fn resolve_graph_query_root(cwd: &Path) -> (PathBuf, PathBuf) {
+/// `pub(crate)`: the telemetry wrapper resolves the same project root the
+/// query verbs answer for, so its record lands in that project's ledger
+/// (DF-WARPFS-181).
+pub(crate) fn resolve_graph_query_root(cwd: &Path) -> (PathBuf, PathBuf) {
     let project_root = cwd
         .ancestors()
         .find(|dir| guard::manifest_path(dir).is_some())

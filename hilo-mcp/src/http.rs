@@ -8,7 +8,9 @@
 //! two real endpoints. Both transports can run from one process.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -30,12 +32,22 @@ struct HealthStatus {
     version: &'static str,
 }
 
-/// Build the HTTP router.
+/// Build the HTTP router (no telemetry ledger attached).
 pub fn router() -> Router {
+    router_with_telemetry(None)
+}
+
+/// Build the HTTP router with the optional graph telemetry ledger path
+/// (DF-WARPFS-181). `hilo serve --http` passes the project's
+/// `.vfs/graph/telemetry.jsonl` so `GET /metrics` exposes the same per-verb
+/// counters the CLI verbs append — read live on every request, so the
+/// endpoint always answers from the ledger as it is NOW.
+pub fn router_with_telemetry(telemetry_path: Option<PathBuf>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .fallback(not_found)
+        .with_state(telemetry_path)
 }
 
 async fn health() -> Json<HealthStatus> {
@@ -70,10 +82,21 @@ async fn not_found() -> (StatusCode, Json<NotFoundHint>) {
 /// `GET /metrics` — the live rate-limiter snapshot
 /// (`{"rate", "queue_depth", "rejected"}`), served from the same
 /// process-wide limiter the stdio loop admits through
-/// ([`crate::server::server_metrics_json`]). A stdio-only process never binds
-/// this router, so the endpoint exists exactly where it is observable.
-async fn metrics() -> Json<serde_json::Value> {
-    Json(crate::server::server_metrics_json())
+/// ([`crate::server::server_metrics_json`]). When the router was built with
+/// a graph telemetry ledger path (DF-WARPFS-181), the response also carries
+/// `graph_telemetry.verbs`: per-verb calls, total durations, unresolved
+/// totals, stale-answer counters, and the summed resolution-class mix,
+/// aggregated live from that ledger — the same numbers the CLI verbs append
+/// to `.vfs/graph/telemetry.jsonl`. A stdio-only process never binds this
+/// router, so the endpoint exists exactly where it is observable.
+async fn metrics(State(telemetry_path): State<Option<PathBuf>>) -> Json<serde_json::Value> {
+    let mut body = crate::server::server_metrics_json();
+    if let Some(path) = telemetry_path {
+        body["graph_telemetry"] = serde_json::json!({
+            "verbs": hilo_graph::telemetry::aggregate(&path),
+        });
+    }
+    Json(body)
 }
 
 /// Bind the HTTP listener on `0.0.0.0:{port}`.
@@ -89,27 +112,33 @@ async fn bind(port: u16) -> McpResult<(tokio::net::TcpListener, SocketAddr)> {
 }
 
 /// Serve HTTP on an already-bound listener until the process exits.
-async fn serve_on(listener: tokio::net::TcpListener) -> McpResult<()> {
-    axum::serve(listener, router()).await?;
+async fn serve_on(
+    listener: tokio::net::TcpListener,
+    telemetry_path: Option<PathBuf>,
+) -> McpResult<()> {
+    axum::serve(listener, router_with_telemetry(telemetry_path)).await?;
     Ok(())
 }
 
 /// Run the HTTP transport on `0.0.0.0:{port}`, blocking the calling thread
 /// until the process exits.
 pub fn run(port: u16) -> McpResult<()> {
-    run_with_ready(port, None)
+    run_with_ready(port, None, None)
 }
 
-/// [`run`] with a readiness signal.
+/// [`run`] with a readiness signal and the optional telemetry ledger path.
 ///
 /// `ready` receives `Ok(())` once the listener is bound, or `Err(reason)` if
 /// startup failed (port taken, address unavailable), so a caller that starts
 /// this on a side thread can fail fast and name the cause instead of racing
 /// a health probe against startup. A dropped receiver is not an error: the
-/// signal is best effort.
+/// signal is best effort. `telemetry_path` (DF-WARPFS-181) points at the
+/// project's `.vfs/graph/telemetry.jsonl` whose aggregation `/metrics`
+/// serves; `None` keeps the historical limiter-only payload.
 pub fn run_with_ready(
     port: u16,
     ready: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+    telemetry_path: Option<PathBuf>,
 ) -> McpResult<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -129,7 +158,7 @@ pub fn run_with_ready(
             let _ = ready.send(Ok(()));
         }
         info!("HTTP transport listening on {addr}");
-        serve_on(listener).await
+        serve_on(listener, telemetry_path).await
     })
 }
 
@@ -152,7 +181,7 @@ mod tests {
             runtime.block_on(async move {
                 let (listener, addr) = bind(0).await.expect("bind");
                 tx.send(addr).expect("address receiver gone");
-                if let Err(e) = serve_on(listener).await {
+                if let Err(e) = serve_on(listener, None).await {
                     eprintln!("serve_on failed: {e}");
                 }
             });
@@ -249,6 +278,98 @@ mod tests {
             "queue_depth missing: {body}"
         );
         assert!(parsed.get("rejected").is_some(), "rejected missing: {body}");
+    }
+
+    /// DF-WARPFS-181: a router built with a telemetry ledger path serves the
+    /// ledger's per-verb aggregation under `graph_telemetry.verbs`, with the
+    /// counters exactly matching the file's records.
+    #[test]
+    fn metrics_with_telemetry_ledger_serves_graph_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = dir.path().join(".vfs").join("graph");
+        std::fs::create_dir_all(&graph).unwrap();
+        let ledger = hilo_graph::telemetry::telemetry_path(dir.path());
+        for (verb, duration, guessed, stale) in [
+            ("graph.warm", 100u64, 2usize, false),
+            ("graph.impact", 50, 1, true),
+            ("graph.impact", 25, 0, false),
+        ] {
+            let record = hilo_graph::telemetry::TelemetryRecord {
+                version: hilo_graph::telemetry::TELEMETRY_SCHEMA_VERSION,
+                verb: verb.to_string(),
+                duration_ms: duration,
+                resolution_class: hilo_graph::telemetry::ResolutionMix::single(
+                    hilo_graph::telemetry::ResolutionClass::Guessed,
+                    guessed,
+                ),
+                unresolved_count: guessed,
+                freshness_state: if stale {
+                    hilo_graph::telemetry::FRESHNESS_STALE.to_string()
+                } else {
+                    hilo_graph::telemetry::FRESHNESS_FRESH.to_string()
+                },
+                answer_shape: "edges:1".to_string(),
+            };
+            hilo_graph::telemetry::append_record(dir.path(), &record).unwrap();
+        }
+
+        // Same start_server shape, but with the ledger path attached.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let path = ledger.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            runtime.block_on(async move {
+                let (listener, addr) = bind(0).await.expect("bind");
+                tx.send(addr).expect("address receiver gone");
+                let _ = serve_on(listener, Some(path)).await;
+            });
+        });
+        let addr = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("server never bound");
+
+        let mut raw = None;
+        for _ in 0..100 {
+            if let Ok(response) = raw_get(addr, "/metrics") {
+                raw = Some(response);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let raw = raw.expect("GET /metrics never succeeded");
+        assert!(raw.starts_with("HTTP/1.1 200"), "expected 200: {raw}");
+        let body = raw
+            .split("\r\n\r\n")
+            .nth(1)
+            .expect("HTTP response with a body");
+        let parsed: serde_json::Value =
+            serde_json::from_str(body).unwrap_or_else(|e| panic!("body not JSON: {e}: {body}"));
+
+        // The limiter keys stay present.
+        assert!(parsed.get("rate").is_some(), "{body}");
+        let verbs = &parsed["graph_telemetry"]["verbs"];
+        assert_eq!(
+            verbs["graph.warm"]["calls"], 1,
+            "per-verb calls must match the ledger: {body}"
+        );
+        assert_eq!(verbs["graph.warm"]["total_duration_ms"], 100);
+        assert_eq!(verbs["graph.warm"]["unresolved_total"], 2);
+        assert_eq!(verbs["graph.warm"]["stale_answers"], 0);
+        assert_eq!(verbs["graph.impact"]["calls"], 2);
+        assert_eq!(verbs["graph.impact"]["total_duration_ms"], 75);
+        assert_eq!(verbs["graph.impact"]["stale_answers"], 1);
+        assert_eq!(verbs["graph.impact"]["unresolved_total"], 1);
+        assert_eq!(
+            verbs["graph.impact"]["resolution_class"]["guessed"], 1,
+            "the summed resolution mix must match the ledger: {body}"
+        );
+        assert!(
+            verbs.get("graph.related").is_none(),
+            "verbs absent from the ledger must be absent from the metrics: {body}"
+        );
     }
 
     #[test]

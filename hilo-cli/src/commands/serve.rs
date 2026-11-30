@@ -52,9 +52,18 @@ pub fn run_in(root: &Path, http: bool, mcp: bool, port: Option<u16>) -> Result<(
 
     if http {
         let port = resolve_http_port(root, port);
+        // DF-WARPFS-181: the HTTP transport serves the project's telemetry
+        // ledger on GET /metrics, so the counters answer for the graph this
+        // server is rooted in.
+        let telemetry_path = root
+            .join(".vfs")
+            .join("graph")
+            .join(hilo_graph::telemetry::TELEMETRY_FILE);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         std::thread::spawn(move || {
-            if let Err(e) = hilo_mcp::http::run_with_ready(port, Some(ready_tx)) {
+            if let Err(e) =
+                hilo_mcp::http::run_with_ready(port, Some(ready_tx), Some(telemetry_path))
+            {
                 tracing::error!("HTTP transport stopped: {e:#}");
             }
         });

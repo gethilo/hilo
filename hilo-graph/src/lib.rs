@@ -27,6 +27,7 @@ pub mod rules;
 pub mod semantic;
 pub mod signal;
 pub mod surfaces;
+pub mod telemetry;
 pub mod terraform;
 pub mod test_classes;
 pub mod wiring;

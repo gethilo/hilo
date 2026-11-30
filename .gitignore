@@ -19,6 +19,9 @@ target/
 # DF-WARPFS-83: freshness ledger (last-warmed git HEAD) — rebuildable, the
 # next completed warm re-stamps it.
 .vfs/graph/state.json
+# DF-WARPFS-181: per-invocation usage telemetry ledger — runtime state the
+# verbs append and GET /metrics aggregates.
+.vfs/graph/telemetry.jsonl
 
 # GitReins local state
 .gitreins/tasks.yaml
@@ -76,6 +79,7 @@ target-local/
 .vfs/graph/.symbols_cache.json
 .vfs/graph/.last_reconcile
 .vfs/graph/state.json
+.vfs/graph/telemetry.jsonl
 .gitreins/rescued-*/
 
 # --- GitReins runtime state that rewrites every judge run (drift law) ---
