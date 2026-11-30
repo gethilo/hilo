@@ -81,6 +81,109 @@ fn file_fingerprint(p: &Path) -> Option<(u128, u64)> {
     Some((nanos, m.len()))
 }
 
+/// DF-WARPFS-183: does a parse-cache entry's recorded blake3 still match the
+/// file's bytes? Entries written before the incremental warm existed carry
+/// no `h` and confirm nothing — the honest answer is "unknown", which means
+/// re-parse; the entry re-stamps its hash on the next write.
+fn cache_hash_confirms(entry: &serde_json::Value, file: &Path) -> bool {
+    let Some(stored) = entry.get("h").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    hilo_graph::content_hash::file_blake3_hex(file)
+        .map(|actual| actual == stored)
+        .unwrap_or(false)
+}
+
+/// DF-WARPFS-183: the files whose cached parse must be re-derived because
+/// the source-file LIST changed (a file appeared or disappeared). This is
+/// the warm-side re-resolution the row asks for, bounded to what the change
+/// can actually affect — re-parsing is the only mechanism warm has to
+/// re-resolve an edge, so the set is every file whose edges could change:
+///
+/// * owners of a cached edge whose `to` is a node form an ADDED file
+///   satisfies (PkgResolver) — the import can now resolve to the new file;
+/// * owners of guessed/unresolved edges (lexical / unresolved rows a
+///   re-derivation may upgrade or retire);
+/// * for Rust adds, every cached file in the same crate: Rust import
+///   emission depends on target existence, so a
+///   `use crate::missing::…` whose module file was absent is SKIPPED at
+///   parse time and leaves no cached trace — only a crate-scoped
+///   re-derivation can discover the edge once the module exists.
+///
+/// `exact_file` edges from untouched files are never in this set: a list
+/// change cannot alter an edge whose endpoints both exist, so their rows
+/// stay byte-identical across the warm.
+fn re_resolution_owners(
+    cwd: &Path,
+    cache: &ParseCache,
+    dirty: &hilo_graph::dirty::GitDirtySet,
+) -> std::collections::HashSet<String> {
+    use hilo_graph::telemetry::{classify_endpoint, ResolutionClass};
+
+    let mut owners = std::collections::HashSet::new();
+    if !dirty.list_changed() {
+        return owners;
+    }
+    let mut resolver = hilo_graph::resolution::PkgResolver::new();
+    let root = hilo_graph::resolution::AnchoredRoot::new(cwd.to_path_buf());
+    let mut added_forms = std::collections::HashSet::new();
+    for added in &dirty.added {
+        if let Some(form) = resolver.pkg_node_at(&root, added) {
+            added_forms.insert(form);
+        }
+    }
+    let added_rust_crates: std::collections::HashSet<String> = dirty
+        .added
+        .iter()
+        .filter(|p| p.ends_with(".rs"))
+        .filter_map(|p| hilo_graph::resolution::crate_name_for_file(&cwd.join(p)))
+        .collect();
+
+    for (owner, entry) in cache.iter() {
+        let Some(edges) = entry.get("edges").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut matched = false;
+        for e in edges {
+            let Some(obj) = e.as_object() else {
+                continue;
+            };
+            if obj.get("from").and_then(|v| v.as_str()) != Some(owner.as_str()) {
+                continue;
+            }
+            let to = obj.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            if added_forms.contains(to) {
+                matched = true;
+                break;
+            }
+            let prov = obj
+                .get("provenance")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ast_exact");
+            if matches!(
+                classify_endpoint(prov, to),
+                ResolutionClass::Guessed | ResolutionClass::Unresolved
+            ) {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            owners.insert(owner.clone());
+            continue;
+        }
+        if !added_rust_crates.is_empty()
+            && owner.ends_with(".rs")
+            && hilo_graph::resolution::crate_name_for_file(&cwd.join(owner))
+                .map(|c| added_rust_crates.contains(&c))
+                .unwrap_or(false)
+        {
+            owners.insert(owner.clone());
+        }
+    }
+    owners
+}
+
 /// Per-file search-index vocabulary persisted beside the parse fingerprint
 /// (DF-WARPFS-76): the definition names and documentation tokens `hilo graph
 /// search` and MCP `vfs_graph_search` index, extracted ONCE during warm
@@ -462,6 +565,147 @@ fn load_or_build_symbol_cache_from_keys(
         index_doc: cache.index_doc,
         #[cfg(test)]
         rebuilt: true,
+    })
+}
+
+/// DF-WARPFS-183: delta refresh of the persisted symbol cache for an
+/// incremental warm. The full-write path used to pay a WHOLE-corpus rescan
+/// (tree-sitter vocabulary extraction over every source file) whenever a
+/// single file was re-parsed — the difference between a ~3s and a ~5.5s
+/// warm. Instead:
+///
+/// 1. one hash-only pass over the source paths refreshes the corpus
+///    fingerprint AND the per-file stat identities (no extraction, no
+///    tree-sitter);
+/// 2. a path whose stat identity moved since the persisted scan gets its
+///    vocabulary refreshed — from its parse-cache entry when that entry's
+///    recorded stat still matches the live file (warm derived the exact
+///    vocabulary for those bytes this run), otherwise by extracting from the
+///    file's own bytes alone;
+/// 3. removed paths drop out of the vocabulary maps.
+///
+/// Falls back to the full scan whenever the persisted cache is unusable
+/// (wrong version/root, unparsable, or its document set no longer matches
+/// the graph's source paths).
+fn load_or_build_symbol_cache_delta(
+    root: &Path,
+    graph: &GraphDB,
+    parse_cache: &ParseCache,
+) -> Result<SymbolCacheLoad> {
+    let root_id = root
+        .canonicalize()
+        .with_context(|| format!("failed to resolve graph root {}", root.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let cache_keys = hilo_graph::parse_cache_keys(root);
+    let paths = symbol_source_paths(graph, &cache_keys)?;
+    let cache_path = symbol_cache_path(root);
+
+    let cached = std::fs::read(&cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<PersistedSymbolCache>(&raw).ok());
+    let usable = matches!(&cached, Some(c)
+        if c.version == SYMBOL_CACHE_VERSION
+            && c.root == root_id
+            && c.symbols.keys().eq(paths.iter())
+            && c.index_doc.keys().eq(paths.iter()));
+    let (mut cache, hash_scan) = match (cached, usable) {
+        (Some(cache), true) => {
+            let hash_scan = scan_symbol_sources(root, &root_id, &paths, false)?;
+            (cache, hash_scan)
+        }
+        _ => {
+            let scan = scan_symbol_sources(root, &root_id, &paths, true)?;
+            let cache = PersistedSymbolCache {
+                version: SYMBOL_CACHE_VERSION,
+                root: root_id,
+                fingerprint: scan.fingerprint,
+                symbols: scan.symbols,
+                index_doc: scan.index_doc,
+                files: scan.files,
+            };
+            write_symbol_cache_atomic(&cache_path, &cache)?;
+            return Ok(SymbolCacheLoad {
+                symbols: cache.symbols,
+                index_doc: cache.index_doc,
+                #[cfg(test)]
+                rebuilt: true,
+            });
+        }
+    };
+
+    // Stat identities come from the hash-only scan (recorded around each
+    // read, so a file moved mid-scan is marked Volatile, never reused).
+    let stale: Vec<String> = paths
+        .iter()
+        .filter(
+            |rel| match (cache.files.get(*rel), hash_scan.files.get(*rel)) {
+                (
+                    Some(SymbolFileStat::Fingerprint { m, s }),
+                    Some(SymbolFileStat::Fingerprint { m: lm, s: ls }),
+                ) => m != lm || s != ls,
+                (Some(SymbolFileStat::Unreadable), Some(SymbolFileStat::Unreadable)) => false,
+                (Some(SymbolFileStat::Volatile), _) | (_, Some(SymbolFileStat::Volatile)) => true,
+                _ => true,
+            },
+        )
+        .cloned()
+        .collect();
+    for rel in &stale {
+        let full = root.join(rel);
+        // Vocabulary from the parse cache ONLY when the entry's recorded
+        // stat still matches the live file — then the entry provably
+        // describes the current bytes. A re-parsed file always satisfies
+        // this (its entry was just written); a hash-confirmed touch does
+        // too; anything else is extracted from the file directly.
+        let live = file_fingerprint(&full).map(|(n, s)| (n as u64, s));
+        let entry = parse_cache.get(rel);
+        let entry_stat = entry.and_then(|e| {
+            let m = e.get("m").and_then(|v| v.as_u64())?;
+            let s = e.get("s").and_then(|v| v.as_u64())?;
+            Some((m, s))
+        });
+        let (names, docs) = match (entry, entry_stat, live) {
+            (Some(e), Some((m, s)), Some((lm, ls)))
+                if m == lm && s == ls && e.get("symbols").is_some() && e.get("doc").is_some() =>
+            {
+                let names =
+                    serde_json::from_value::<Vec<String>>(e["symbols"].clone()).unwrap_or_default();
+                let docs =
+                    serde_json::from_value::<Vec<String>>(e["doc"].clone()).unwrap_or_default();
+                (names, docs)
+            }
+            _ => match std::fs::read_to_string(&full) {
+                Ok(source) => (
+                    hilo_graph::signal::extract_symbol_names_for_index(rel, &source),
+                    hilo_graph::semantic::extract_doc_tokens(rel, &source),
+                ),
+                Err(_) => (Vec::new(), Vec::new()),
+            },
+        };
+        cache.symbols.insert(rel.clone(), names);
+        cache.index_doc.insert(rel.clone(), docs);
+    }
+    // Removed paths (deleted files) leave the vocabulary maps entirely.
+    let live_paths: std::collections::HashSet<&String> = paths.iter().collect();
+    let removed: Vec<String> = cache
+        .files
+        .keys()
+        .filter(|k| !live_paths.contains(*k))
+        .cloned()
+        .collect();
+    for rel in removed {
+        cache.symbols.remove(&rel);
+        cache.index_doc.remove(&rel);
+    }
+    cache.files = hash_scan.files;
+    cache.fingerprint = hash_scan.fingerprint;
+    write_symbol_cache_atomic(&cache_path, &cache)?;
+    Ok(SymbolCacheLoad {
+        symbols: cache.symbols,
+        index_doc: cache.index_doc,
+        #[cfg(test)]
+        rebuilt: false,
     })
 }
 
@@ -853,13 +1097,65 @@ pub fn run_warm_in(
     // absence, unborn HEAD, and a missing/corrupt ledger all resolve to
     // "not stale" — the check never wedges a warm, and files touched after
     // the pull keep the normal `--changed` behavior via their fresh mtimes.
-    let head_moved = if changed {
+    //
+    // DF-WARPFS-183: the incremental plan. `--changed` keeps its legacy
+    // mtime-cutoff semantics untouched. Every other warm is incremental:
+    //
+    // * built-at HEAD == current HEAD (the ledger matches): the dirty set
+    //   is ONE `git status --porcelain` call. Tracked modifications are
+    //   re-parsed outright; adds/untracked and every (mtime, size) stat
+    //   miss are confirmed with blake3 before a re-parse, so a touch-only
+    //   change never re-parses.
+    // * built-at HEAD != current HEAD (commit / pull / rebase moved it):
+    //   the dirty set is the UNION of the worktree status and the
+    //   `git diff --name-status` between the built-at sha and HEAD. This
+    //   is the same correctness guarantee a full rebuild would give
+    //   (every file whose content can differ from what warm last saw is
+    //   enumerated) without punishing an ordinary post-commit warm with a
+    //   full re-parse of the corpus.
+    // * no readable built-at sha (non-git dir, never stamped, corrupt
+    //   ledger, sha garbage-collected): no force set at all — every
+    //   (mtime, size) stat miss is blake3-confirmed, which is exactly the
+    //   owner's hash-first fallback and still re-parses every real edit.
+    let git_dirty: Option<hilo_graph::dirty::GitDirtySet> = if changed {
         None
     } else {
-        hilo_graph::freshness::check_staleness(cwd)
+        let graph_dir = cwd.join(".vfs").join("graph");
+        let built_at = hilo_graph::freshness::FreshnessState::load(&graph_dir).last_warm_head;
+        match built_at.as_deref() {
+            None => None,
+            Some(built_sha) => match hilo_graph::freshness::git_head(cwd) {
+                None => None,
+                Some(head) if head == built_sha => hilo_graph::dirty::git_dirty_set(cwd),
+                Some(head) => {
+                    eprintln!(
+                        "warning: git HEAD moved since the last warm ({built_sha} -> {head}); reconciling the committed diff instead of a full rebuild"
+                    );
+                    match hilo_graph::dirty::git_commit_dirty_set(cwd, built_sha, &head) {
+                        Some(committed) => {
+                            let mut union =
+                                hilo_graph::dirty::git_dirty_set(cwd).unwrap_or_default();
+                            union.merge(committed);
+                            Some(union)
+                        }
+                        // The built-at sha is unreadable (gc/shallow clone):
+                        // no force set — the blake3 confirm pass still
+                        // catches every real content change.
+                        None => None,
+                    }
+                }
+            },
+        }
     };
-    if let Some(reason) = head_moved.as_ref() {
-        eprintln!("warning: graph is out of date — {reason}");
+    if let Some(dirty) = git_dirty.as_ref() {
+        if !dirty.is_empty() {
+            eprintln!(
+                "  incremental: {} modified, {} added, {} deleted (git dirty set)",
+                dirty.modified.len(),
+                dirty.added.len(),
+                dirty.deleted.len()
+            );
+        }
     }
 
     // Workspace warms are scoped to manifest-declared mounted members.
@@ -934,6 +1230,32 @@ pub fn run_warm_in(
         }
     }
 
+    // DF-WARPFS-183: per-language sharding of the re-parse work this warm
+    // owes, reported on the same summary surface warm already uses. The
+    // shards share the ONE parse cache and the ONE freshness ledger — no
+    // new store — so every language's plan is visible without extra state.
+    if let Some(dirty) = git_dirty.as_ref() {
+        if !dirty.modified.is_empty() {
+            let mut by_lang: std::collections::BTreeMap<String, usize> = Default::default();
+            for rel in &dirty.modified {
+                let lang = match Language::from_path(Path::new(rel)) {
+                    Some(l) => format!("{l:?}"),
+                    None => "other".to_string(),
+                };
+                *by_lang.entry(lang).or_default() += 1;
+            }
+            let shards = by_lang
+                .iter()
+                .map(|(lang, n)| format!("{lang}={n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!(
+                "  incremental: {} re-parse shard(s): {shards}",
+                dirty.modified.len()
+            );
+        }
+    }
+
     // Optional language filter (e.g. --language rust).
     if let Some(ref lang_str) = language {
         let ext = match lang_str.as_str() {
@@ -973,16 +1295,29 @@ pub fn run_warm_in(
     }
 
     if source_files.is_empty() {
-        println!(
-            "No supported source files found. Supported extensions: {}",
-            Language::all_extensions().join(", ")
-        );
-        exclusions.print();
-        // GAP-065: vacuously closes the arithmetic (0 files discovered).
-        CoverageReport::default().print();
-        // DF-WARPFS-181: every warm exit answers with the same summary shape.
-        crate::commands::telemetry::note_answer("summary");
-        return Ok(());
+        // DF-WARPFS-183: an empty walk with pending git DELETIONS means the
+        // graph's source files were removed (deletions are never discovered
+        // by the walk). Fall through so the prune pass below can retire
+        // their rows instead of leaving stale edges behind an
+        // empty-looking warm. A genuinely sourceless tree keeps the early
+        // return.
+        let deletions_pending = git_dirty
+            .as_ref()
+            .map(|d| !d.deleted.is_empty())
+            .unwrap_or(false);
+        if !deletions_pending {
+            println!(
+                "No supported source files found. Supported extensions: {}",
+                Language::all_extensions().join(", ")
+            );
+            exclusions.print();
+            // GAP-065: vacuously closes the arithmetic (0 files discovered).
+            CoverageReport::default().print();
+            // DF-WARPFS-181: every warm exit answers with the same summary shape.
+            crate::commands::telemetry::note_answer("summary");
+            return Ok(());
+        }
+        eprintln!("  incremental: no source files remain — reconciling the inventory");
     }
 
     // Count languages for summary output.
@@ -998,6 +1333,20 @@ pub fn run_warm_in(
 
     // PERF-002: load per-file parse cache (mtime+size keyed).
     let cache = load_parse_cache(cwd);
+    // DF-WARPFS-183: file list changed → the owners a re-derivation could
+    // change (see `re_resolution_owners`). Computed once, before the parse
+    // loop; its members are re-parsed even when their stat fingerprint
+    // still matches the cache.
+    let re_resolve: HashSet<String> = match git_dirty.as_ref() {
+        Some(dirty) => re_resolution_owners(cwd, &cache, dirty),
+        None => HashSet::new(),
+    };
+    if !re_resolve.is_empty() {
+        eprintln!(
+            "  incremental: re-resolving {} file(s) whose edges a file-list change can upgrade",
+            re_resolve.len()
+        );
+    }
     let cached_files = AtomicUsize::new(0);
     let new_entries: std::sync::Mutex<ParseCache> = std::sync::Mutex::new(ParseCache::new());
 
@@ -1033,11 +1382,34 @@ pub fn run_warm_in(
             }
 
             // PERF-002: cache hit (same mtime+size) -> reuse edges, skip parse.
+            // DF-WARPFS-183: the hit test is now three-tier. A file the git
+            // dirty set (or the re-resolution set) marks is re-parsed even
+            // when its (mtime, size) still matches the cache (a pull
+            // preserves both). A file whose stat matches is a hit. A stat
+            // MISS is confirmed with blake3 before re-parsing, so a
+            // touch-only change — and an untracked file warm already saw —
+            // stays skipped while a real content edit re-parses. The legacy
+            // `--changed` mode keeps its pure stat semantics.
             if let Some((nanos, size)) = file_fingerprint(file) {
                 if let Some(entry) = cache.get(&rel) {
-                    if entry.get("m").and_then(|v| v.as_u64()) == Some(nanos as u64)
-                        && entry.get("s").and_then(|v| v.as_u64()) == Some(size)
-                    {
+                    let stat_match = entry.get("m").and_then(|v| v.as_u64()) == Some(nanos as u64)
+                        && entry.get("s").and_then(|v| v.as_u64()) == Some(size);
+                    let forced = git_dirty
+                        .as_ref()
+                        .map(|d| d.modified.contains(&rel) || re_resolve.contains(&rel))
+                        .unwrap_or(false);
+                    let entry_match = if forced {
+                        false
+                    } else if stat_match {
+                        true
+                    } else if !changed {
+                        // (mtime, size) moved: hash-first directive —
+                        // blake3 confirms the bytes before a re-parse.
+                        cache_hash_confirms(entry, file)
+                    } else {
+                        false
+                    };
+                    if entry_match {
                         if let Some(arr) = entry.get("edges").and_then(|v| v.as_array()) {
                             let edges: Vec<Edge> = arr
                                 .iter()
@@ -1066,17 +1438,34 @@ pub fn run_warm_in(
                                     // stays a miss, so the next query re-derives
                                     // and the next warm tries again.
                                     let size = file_fingerprint(file).map(|(_, s)| s).unwrap_or(0);
-                                    let terms = if size > MAX_SYMBOL_SOURCE_BYTES {
-                                        Some((Vec::new(), Vec::new()))
+                                    // DF-WARPFS-183: keep the source around so
+                                    // the entry can carry the blake3 of the
+                                    // exact bytes its edges were derived from.
+                                    let source = if size > MAX_SYMBOL_SOURCE_BYTES {
+                                        None
                                     } else {
-                                        std::fs::read_to_string(file)
-                                            .ok()
-                                            .map(|source| parse_cache_terms(&rel, &source))
+                                        std::fs::read_to_string(file).ok()
+                                    };
+                                    let terms = match source.as_deref() {
+                                        Some(source) => Some(parse_cache_terms(&rel, source)),
+                                        None if size > MAX_SYMBOL_SOURCE_BYTES => {
+                                            Some((Vec::new(), Vec::new()))
+                                        }
+                                        None => None,
                                     };
                                     if let Some((symbols, doc)) = terms {
                                         let mut enriched = serde_json::json!({
                                             "m": file_fingerprint(file).map(|(n, _)| n as u64).unwrap_or(0),
                                             "s": file_fingerprint(file).map(|(_, s)| s).unwrap_or(0),
+                                            // DF-WARPFS-183: blake3 of the bytes
+                                            // behind this entry, so a later
+                                            // stat miss can be confirmed
+                                            // instead of re-parsed.
+                                            "h": source.as_ref().map(|s| {
+                                                hilo_graph::content_hash::bytes_blake3_hex(
+                                                    s.as_bytes(),
+                                                )
+                                            }),
                                             "edges": edges,
                                             "symbols": symbols,
                                             "doc": doc,
@@ -1155,6 +1544,9 @@ pub fn run_warm_in(
             let entry = serde_json::json!({
                 "m": file_fingerprint(file).map(|(n, _)| n as u64).unwrap_or(0),
                 "s": file_fingerprint(file).map(|(_, s)| s).unwrap_or(0),
+                // DF-WARPFS-183: blake3 of the exact bytes these edges were
+                // derived from — the confirm key for the incremental warm.
+                "h": hilo_graph::content_hash::bytes_blake3_hex(source.as_bytes()),
                 "edges": edges,
                 "symbols": symbols,
                 "doc": doc,
@@ -1167,23 +1559,27 @@ pub fn run_warm_in(
         .collect();
 
     // PERF-002: persist updated cache entries (fresh parses only).
+    // DF-WARPFS-183: a DELETED file's entry must also leave the cache in the
+    // same pass — even when nothing was re-parsed this warm — so the cache
+    // never outlives the tree it describes.
     {
         let mut new_entries = new_entries.lock().unwrap();
-        if !new_entries.is_empty() {
+        let live: std::collections::HashSet<String> = source_files
+            .iter()
+            .map(|f| {
+                f.strip_prefix(cwd)
+                    .unwrap_or(f)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let cache_shrank = cache.keys().any(|k| !live.contains(k));
+        if !new_entries.is_empty() || cache_shrank {
             let mut merged = cache.clone();
             for (k, v) in new_entries.drain() {
                 merged.insert(k, v);
             }
             // drop entries for files no longer present
-            let live: std::collections::HashSet<String> = source_files
-                .iter()
-                .map(|f| {
-                    f.strip_prefix(cwd)
-                        .unwrap_or(f)
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect();
             merged.retain(|k, _| live.contains(k));
             save_parse_cache(cwd, &merged)?;
         }
@@ -1550,7 +1946,12 @@ pub fn run_warm_in(
 
     // Persist source-defined symbols alongside the graph. This is deliberately
     // a warm/search concern; impact only reads the resulting index.
-    load_or_build_symbol_cache(cwd, &graph).context("failed to build graph symbol index")?;
+    // DF-WARPFS-183: the incremental warm refreshes the symbol cache as a
+    // delta — one hash-only fingerprint pass plus per-changed-path vocabulary
+    // refresh from the parse cache — instead of rescanning the whole corpus.
+    let fresh_cache = load_parse_cache(cwd);
+    load_or_build_symbol_cache_delta(cwd, &graph, &fresh_cache)
+        .context("failed to build graph symbol index")?;
 
     Ok(())
 }
@@ -6012,6 +6413,363 @@ mod tests {
         assert!(
             keys.contains(&"lib.rs".to_string()),
             "control file: {keys:?}"
+        );
+    }
+
+    // ======================================================================
+    // DF-WARPFS-183: incremental warm — git-native dirty set, blake3
+    // content-confirm, commit-diff reconciliation, re-resolution, prune
+    // ======================================================================
+
+    /// A git-tracked Rust crate fixture: Cargo.toml + src/lib.rs declaring
+    /// two modules (one backed, one deliberately missing) + src/user.rs
+    /// whose imports reference both. Returns (root, head-sha).
+    fn git_rust_fixture() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture_manifest(dir.path());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "mod helper;\nmod missing;\n").unwrap();
+        std::fs::write(dir.path().join("src/helper.rs"), "pub fn helper_fn() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/user.rs"),
+            "use crate::helper::helper_fn;\nuse crate::missing::missing_fn;\npub fn call() {\n    helper_fn();\n}\n",
+        )
+        .unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .expect("git must be available for incremental-warm tests");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "--quiet"]);
+        run(&["config", "user.email", "hilo-test@example.invalid"]);
+        run(&["config", "user.name", "Hilo Test"]);
+        run(&["add", "."]);
+        run(&["commit", "--quiet", "-m", "fixture"]);
+        let head = run(&["rev-parse", "HEAD"]);
+        (dir, head)
+    }
+
+    fn warm_incremental_fixture(root: &Path, home: &Path) {
+        let no_ctx = |_root: &Path| {
+            Ok(
+                hilo_core::manifest::Manifest::parse("version: 2\nproject:\n  name: fixture\n")
+                    .unwrap(),
+            )
+        };
+        run_warm_in(
+            root,
+            false,
+            None,
+            false,
+            false,
+            Some(home.to_path_buf()),
+            &no_ctx,
+        )
+        .unwrap();
+    }
+
+    /// One cache entry as (mtime, size, blake3-hash) triple.
+    fn cache_entry(root: &Path, rel: &str) -> (u64, u64, Option<String>) {
+        let raw =
+            std::fs::read_to_string(root.join(".vfs").join("graph").join(".parse_cache.json"))
+                .unwrap_or_else(|e| panic!("parse cache must exist: {e}"));
+        let cache: std::collections::HashMap<String, serde_json::Value> =
+            serde_json::from_str(&raw).unwrap();
+        let e = cache
+            .get(rel)
+            .unwrap_or_else(|| panic!("cache entry for {rel} must exist"));
+        (
+            e.get("m").and_then(|v| v.as_u64()).unwrap_or(0),
+            e.get("s").and_then(|v| v.as_u64()).unwrap_or(0),
+            e.get("h").and_then(|v| v.as_str()).map(str::to_string),
+        )
+    }
+
+    fn cache_has_key(root: &Path, rel: &str) -> bool {
+        let raw =
+            std::fs::read_to_string(root.join(".vfs").join("graph").join(".parse_cache.json"))
+                .unwrap_or_default();
+        let cache: std::collections::HashMap<String, serde_json::Value> =
+            serde_json::from_str(&raw).unwrap();
+        cache.contains_key(rel)
+    }
+
+    fn edges_jsonl_rows(root: &Path) -> Vec<String> {
+        let raw = std::fs::read_to_string(root.join(".vfs").join("graph").join("edges.jsonl"))
+            .unwrap_or_default();
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn edges_jsonl_contains(root: &Path, needle: &str) -> bool {
+        edges_jsonl_rows(root)
+            .iter()
+            .any(|row| row.contains(needle))
+    }
+
+    #[test]
+    fn warm_git_touch_only_change_is_not_reparsed_but_content_edit_is() {
+        let home = TempDir::new().unwrap();
+        let (project, _head) = git_rust_fixture();
+        // Drop the fixture's src/ shape: this test only needs two plain
+        // files, and the crate fixture is reused for the re-resolution
+        // test below.
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture_manifest(dir.path());
+        std::fs::write(dir.path().join("lib.rs"), "fn lib_fn() {}\n").unwrap();
+        std::fs::write(dir.path().join("helper.rs"), "fn helper_fn() {}\n").unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "--quiet"]);
+        run(&["config", "user.email", "hilo-test@example.invalid"]);
+        run(&["config", "user.name", "Hilo Test"]);
+        run(&["add", "."]);
+        run(&["commit", "--quiet", "-m", "seed"]);
+        run(&["rev-parse", "HEAD"]);
+
+        warm_incremental_fixture(dir.path(), home.path());
+        let (m1, _s1, h1) = cache_entry(dir.path(), "lib.rs");
+        assert!(h1.is_some(), "warm must record the blake3 confirm key");
+
+        // RED arm A (skip): touch — IDENTICAL bytes, moved mtime.
+        let before = std::fs::read(dir.path().join("lib.rs")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(dir.path().join("lib.rs"), &before).unwrap();
+        warm_incremental_fixture(dir.path(), home.path());
+        let (m2, _s2, h2) = cache_entry(dir.path(), "lib.rs");
+        assert_eq!(h1, h2, "touch-only must not change the recorded hash");
+        assert_eq!(
+            m1, m2,
+            "touch-only must NOT re-parse: the cache entry (mtime) must be untouched"
+        );
+
+        // RED arm B (re-parse): a real content edit.
+        std::fs::write(dir.path().join("lib.rs"), "fn lib_fn() { changed }\n").unwrap();
+        warm_incremental_fixture(dir.path(), home.path());
+        let (m3, _s3, h3) = cache_entry(dir.path(), "lib.rs");
+        assert_ne!(m2, m3, "a content edit MUST re-parse");
+        assert_ne!(h2, h3, "a content edit must re-stamp the blake3 key");
+        let _ = (project, run(&["status", "--porcelain"]));
+    }
+
+    #[test]
+    fn warm_non_git_touch_only_change_is_not_reparsed_but_content_edit_is() {
+        // The hash-first fallback: no git at all — (mtime, size) stat pass,
+        // blake3 confirms the candidates.
+        let home = TempDir::new().unwrap();
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        write_fixture_manifest(dir.path());
+        std::fs::write(dir.path().join("lib.rs"), "fn lib_fn() {}\n").unwrap();
+        assert!(
+            hilo_graph::freshness::git_head(dir.path()).is_none(),
+            "fixture premise: this tempdir must sit outside any git repo"
+        );
+
+        warm_incremental_fixture(dir.path(), home.path());
+        let (m1, _s1, h1) = cache_entry(dir.path(), "lib.rs");
+        assert!(h1.is_some());
+
+        // Touch-only: identical bytes, moved mtime — blake3 keeps it skipped.
+        let before = std::fs::read(dir.path().join("lib.rs")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(dir.path().join("lib.rs"), &before).unwrap();
+        warm_incremental_fixture(dir.path(), home.path());
+        let (m2, _s2, h2) = cache_entry(dir.path(), "lib.rs");
+        assert_eq!(h1, h2);
+        assert_eq!(m1, m2, "touch-only must NOT re-parse without git either");
+
+        // Content edit: same size even — only the bytes differ.
+        std::fs::write(dir.path().join("lib.rs"), "fn lib_f() {}\n").unwrap();
+        warm_incremental_fixture(dir.path(), home.path());
+        let (m3, _s3, h3) = cache_entry(dir.path(), "lib.rs");
+        assert_ne!(m2, m3, "a content edit MUST re-parse");
+        assert_ne!(h2, h3);
+    }
+
+    #[test]
+    fn warm_commit_after_warm_reparses_via_commit_diff_even_with_restored_mtime() {
+        // The pull simulation: content changes, then the mtime is restored
+        // to what the cache recorded — stat says "unchanged", git status
+        // says clean (everything is committed), but the built-at HEAD
+        // moved. Only the commit-diff leg of the dirty set can catch it.
+        let home = TempDir::new().unwrap();
+        let (dir, _head) = git_rust_fixture();
+        warm_incremental_fixture(dir.path(), home.path());
+        let (_m1, _s1, h1) = cache_entry(dir.path(), "src/user.rs");
+        let mtime1 = std::fs::metadata(dir.path().join("src/user.rs"))
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        // Edit + commit (HEAD moves; git status comes back clean).
+        std::fs::write(
+            dir.path().join("src/user.rs"),
+            "use crate::helper::helper_fn;\npub fn call() {\n    helper_fn();\n}\n",
+        )
+        .unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["add", "-A"]);
+        run(&["commit", "--quiet", "-m", "drop missing import"]);
+        // Restore the mtime the cache recorded: the stat pass now lies.
+        let f = std::fs::File::options()
+            .append(true)
+            .open(dir.path().join("src/user.rs"))
+            .unwrap();
+        f.set_modified(mtime1).unwrap();
+        drop(f);
+
+        warm_incremental_fixture(dir.path(), home.path());
+        let (_m2, _s2, h2) = cache_entry(dir.path(), "src/user.rs");
+        assert_ne!(
+            h1, h2,
+            "a committed content change must re-parse even when (mtime, size) matches: the commit diff is the only witness"
+        );
+    }
+
+    #[test]
+    fn warm_added_module_upgrades_the_skipped_import() {
+        // AC (d): src/missing.rs is declared (`mod missing;`) but absent, so
+        // warm 1 SKIPS the `use crate::missing::…` edge entirely (Rust
+        // emission depends on target existence). Adding the file must
+        // re-derive its owner and emit the exact edge.
+        let home = TempDir::new().unwrap();
+        let (dir, _head) = git_rust_fixture();
+        warm_incremental_fixture(dir.path(), home.path());
+        assert!(
+            !edges_jsonl_contains(dir.path(), "src/missing.rs"),
+            "premise: the missing module emits no edge yet"
+        );
+        let before = edges_jsonl_rows(dir.path());
+        let helper_rows_before: Vec<&String> = before
+            .iter()
+            .filter(|r| r.contains("src/helper.rs"))
+            .collect();
+        assert!(
+            !helper_rows_before.is_empty(),
+            "premise: warm 1 emitted the exact user.rs->helper.rs edge"
+        );
+
+        // Add the missing module as an UNTRACKED file (git dirty set: added).
+        std::fs::write(
+            dir.path().join("src/missing.rs"),
+            "pub fn missing_fn() {}\n",
+        )
+        .unwrap();
+        warm_incremental_fixture(dir.path(), home.path());
+
+        let after = edges_jsonl_rows(dir.path());
+        assert!(
+            after.iter().any(|r| r.contains("\"from\":\"src/user.rs\"")
+                && r.contains("\"to\":\"src/missing.rs\"")),
+            "the added module must satisfy the previously skipped import: {after:?}"
+        );
+        // The exact rows that existed before survive byte-identically.
+        for row in &helper_rows_before {
+            assert!(
+                after.contains(row),
+                "untouched exact rows must stay byte-identical: {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn warm_deleted_file_prunes_its_edges() {
+        // AC (c): delete a source file → its rows leave edges.jsonl and the
+        // parse cache in the SAME pass, with no stale leftovers.
+        let home = TempDir::new().unwrap();
+        let (dir, _head) = git_rust_fixture();
+        warm_incremental_fixture(dir.path(), home.path());
+        assert!(edges_jsonl_contains(dir.path(), "\"from\":\"src/user.rs\""));
+
+        std::fs::remove_file(dir.path().join("src/user.rs")).unwrap();
+        warm_incremental_fixture(dir.path(), home.path());
+
+        assert!(
+            !edges_jsonl_contains(dir.path(), "\"from\":\"src/user.rs\""),
+            "the deleted file's rows must be pruned from edges.jsonl: {:?}",
+            edges_jsonl_rows(dir.path())
+        );
+        assert!(
+            !cache_has_key(dir.path(), "src/user.rs"),
+            "the deleted file's parse-cache entry must be dropped"
+        );
+    }
+
+    #[test]
+    fn warm_edit_refreshes_symbol_cache_as_delta() {
+        // DF-WARPFS-183: a one-file edit must update the persisted symbol
+        // index for THAT file without losing any other path's vocabulary —
+        // the delta refresh reads the corpus once hash-only and takes the
+        // changed vocabulary from the parse cache.
+        let home = TempDir::new().unwrap();
+        let (dir, _head) = git_rust_fixture();
+        warm_incremental_fixture(dir.path(), home.path());
+        let sym_path = dir
+            .path()
+            .join(".vfs")
+            .join("graph")
+            .join(".symbols_cache.json");
+        let raw = std::fs::read_to_string(&sym_path).unwrap();
+        let cache: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let before_symbols = cache["symbols"].as_object().unwrap().clone();
+        assert!(before_symbols.contains_key("src/user.rs"));
+
+        // A real content edit introducing a brand-new symbol.
+        let mut src = std::fs::read_to_string(dir.path().join("src/user.rs")).unwrap();
+        src.push_str("pub fn brand_new_probe_183() {}\n");
+        std::fs::write(dir.path().join("src/user.rs"), src).unwrap();
+        warm_incremental_fixture(dir.path(), home.path());
+
+        let raw = std::fs::read_to_string(&sym_path).unwrap();
+        let cache: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let after_symbols = cache["symbols"].as_object().unwrap().clone();
+        assert_eq!(
+            before_symbols.keys().collect::<Vec<_>>(),
+            after_symbols.keys().collect::<Vec<_>>(),
+            "the document set must be unchanged by a one-file edit"
+        );
+        let user_terms = serde_json::to_string(&after_symbols["src/user.rs"]).unwrap();
+        assert!(
+            user_terms.contains("brand_new_probe_183"),
+            "the edited file's vocabulary must be refreshed: {user_terms}"
+        );
+        // Untouched files keep their vocabulary.
+        assert_eq!(
+            before_symbols["src/helper.rs"],
+            after_symbols["src/helper.rs"]
         );
     }
 
