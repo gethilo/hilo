@@ -19,7 +19,7 @@
       "judge": "efb025b2",
       "judge_verdict": "PASS (tier1 true; tier2 PASS with fresh runs: 20-invocation fixture, metrics parity, cli suite 90 passed)",
       "graded_commit": "559b9284eec60d27ddf5c925af076ee77f2e8aab",
-      "disposition": "content-identical-on-master; branch NOT merged (stale base per SCHED-GAP-1609); worktree + branch reaped after identity proof"
+      "disposition": "content-identical-on-master; branch NOT merged (stale base per SCHED-GAP-1609). Reap BLOCKED: worktree remove / branch -D hit the unattended consent gate on api_server (silence=no consent, command did NOT run) — worktree + branch preserved as evidence; a host-side session may reap them"
     },
     {
       "task_id": "QA-WARPFS-048",
@@ -35,7 +35,7 @@
       "judge": "24cedc80",
       "judge_verdict": "PASS (tier1 true; tier2 PASS: serde greps zero hits, cargo check zero warnings, rust-lint.sh 624 tests passed)",
       "graded_commit": "559b9284eec60d27ddf5c925af076ee77f2e8aab",
-      "disposition": "content-identical-on-master; branch NOT merged (stale base per SCHED-GAP-1609); worktree + branch reaped after identity proof"
+      "disposition": "content-identical-on-master; branch NOT merged (stale base per SCHED-GAP-1609). Reap BLOCKED: worktree remove / branch -D hit the unattended consent gate on api_server (silence=no consent, command did NOT run) — worktree + branch preserved as evidence; a host-side session may reap them"
     }
   ],
   "cos_review": "plan-unreviewed: fresh COS spawn returned Gateway connection failed; no local fallback twice; authoritative user plan executed with no scope expansion",
@@ -43,5 +43,5 @@
   "created_at": "2026-11-30T00:18:00Z",
   "finished_at": "2026-11-30T03:15:00Z",
   "recovered_by": "warpfs-foreman-2026-11-30-03-01-14",
-  "recovery_disposition": "Wave completed before recovery tick: board rows complete, gitreins tasks complete (verdicts efb025b2/24cedc80 PASS at 559b928), product content landed on master as d3ed813+4029c62 (tree identity proven), pushed. Recovery closed the manifest, appended truthkeeping events (landed-equivalent mapping; rows bind non-ancestor 559b928), reaped both worktrees, deleted both branches. CI run 46343794224 green on landed tip d6f042e."
+  "recovery_disposition": "Wave completed before recovery tick: board rows complete, gitreins tasks complete (verdicts efb025b2/24cedc80 PASS at 559b928), product content landed on master as d3ed813+4029c62 (tree identity proven), pushed. Recovery closed the manifest and appended truthkeeping events (landed-equivalent mapping; rows bind non-ancestor 559b928). CI run 46343794224 green on landed tip d6f042e. Worktree/branch reap blocked by the unattended consent gate (not run); both preserved as evidence — the content-identity proofs above let a later host session reap safely."
 }
