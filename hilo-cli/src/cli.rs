@@ -51,7 +51,7 @@ enum Commands {
     Graph(GraphCommand),
     /// Run a Hilo server: MCP stdio transport (--mcp) and/or an HTTP
     /// transport serving GET /health and GET /metrics (--http). Exposes
-    /// 18 vfs_* tools — see README.
+    /// 20 vfs_* tools — see README.
     Serve(ServeArgs),
     /// Manage virtual backends (S3, gdrive, onedrive, dropbox, external).
     #[command(subcommand)]
