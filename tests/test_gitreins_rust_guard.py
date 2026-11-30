@@ -244,6 +244,172 @@ class RustGuardTest(unittest.TestCase):
             self.assertIn("infrastructure unavailable", result.stdout)
             self.assertNotIn("clippy reported findings", result.stdout)
 
+    # ── DF-WARPFS-188 skip behavior: contract pins + regression arms ────────
+    _SKIP_LINE = (
+        "rust-lint: skipped: no rust changes in the graded diff "
+        "(board-only commit; DF-WARPFS-188)"
+    )
+
+    def _working_stub_env(self, root):
+        """Fast full-lane environment: green rust-analyzer + cargo stubs.
+
+        The stub cargo is ALSO copied into CARGO_HOME/bin because
+        rust-lint.sh prepends CARGO_HOME/bin ahead of the caller PATH, so a
+        stub only on PATH would lose to the (already resolved) cargo-home.
+        The clippy stub sleeps briefly before exiting 0: rust-lint.sh
+        verifies the setsid'd cargo process group with `ps -o pgid=` a
+        moment after the fork, and an instant-exit stub can be dead — or
+        worse, PID-recycled on this loaded shared host — before that probe,
+        flaking the check as "could not isolate cargo process group". A
+        short sleep guarantees the probe sees a live child. Both toolchain
+        stubs answer green so the entire lint lane runs in about a second
+        entirely inside *root* — never the real toolchain.
+        """
+        stub_dir = root / "stub"
+        stub_dir.mkdir()
+        rust_analyzer = stub_dir / "rust-analyzer"
+        rust_analyzer.write_text(
+            "#!/usr/bin/env bash\necho 'rust-analyzer 1.98.0 (stub)'\n"
+        )
+        rust_analyzer.chmod(0o755)
+        self._stub_cargo(
+            stub_dir,
+            'if [ "$1" = "clippy" ]; then sleep 0.5; exit 0; fi\n'
+            "echo 'running 0 tests'\nexit 0",
+        )
+        cargo_home = root / "cargo-home"
+        (cargo_home / "bin").mkdir(parents=True)
+        shutil.copyfile(stub_dir / "cargo", cargo_home / "bin/cargo")
+        (cargo_home / "bin/cargo").chmod(0o755)
+        # rust-lint.sh only keeps a usable CARGO_TARGET_DIR; pre-create it so
+        # the run stays inside the tempdir instead of the shared account cache.
+        (root / "target").mkdir()
+        env = self._env_with_rust_analyzer_on_path(stub_dir)
+        env["CARGO_HOME"] = str(cargo_home)
+        env["CARGO_TARGET_DIR"] = str(root / "target")
+        return env
+
+    def _commit_fixture(self, root):
+        """git init + add + commit so the fixture tree is clean (porcelain empty).
+
+        Identity is passed with -c flags: the shared env builder strips GIT_*
+        variables, and the tests must not touch the account gitconfig.
+        """
+        args = ("git", "-c", "user.name=fixture", "-c",
+                "user.email=fixture@example.com")
+
+        def git(*rest):
+            return subprocess.run(
+                (*args, *rest),
+                cwd=root,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+
+        self.assertEqual(git("init", "-q").returncode, 0)
+        self.assertEqual(git("add", ".").returncode, 0)
+        self.assertEqual(git("commit", "-q", "-m", "fixture init").returncode, 0)
+
+    def _dirty_board_file(self, root):
+        """Leave a board-only untracked file: porcelain non-empty, no rust."""
+        board = root / ".coding-hermes" / "board"
+        board.mkdir(parents=True)
+        (board / "tasks.jsonl").write_text('{"id": "DF-WARPFS-188"}\n')
+
+    def _run_gate(self, root, env):
+        return subprocess.run(
+            ("bash", "scripts/rust-lint.sh"),
+            cwd=root,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=120,
+        )
+
+    def test_board_only_dirty_tree_skips_fast_with_visible_line(self):
+        """Board-only dirty tree: the skip fires fast with the visible line.
+
+        Pins the intended DF-WARPFS-188 fast path: when the ONLY local change
+        is grading paperwork (.coding-hermes/board/tasks.jsonl), the script
+        exits 0 with the machine-readable skip line before the rust-analyzer
+        or clippy legs do any work.
+        """
+        with tempfile.TemporaryDirectory(prefix="hilo-skip-board-only-") as tmp:
+            root = Path(tmp)
+            self._fixture(root)
+            self._commit_fixture(root)
+            self._dirty_board_file(root)
+            (root / "cargo-home").mkdir()
+            (root / "target").mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["CARGO_HOME"] = str(root / "cargo-home")
+            env["CARGO_TARGET_DIR"] = str(root / "target")
+            result = self._run_gate(root, env)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn(self._SKIP_LINE, result.stdout)
+            # Skipped BEFORE the lint lanes ran: no rust-analyzer/clippy work.
+            self.assertNotIn("rust-lint: rust-analyzer ran:", result.stdout)
+            self.assertNotIn("clippy --workspace", result.stdout)
+
+    def test_untracked_rust_file_blocks_the_skip(self):
+        """DEFECT arm (judge FAIL, history ddcde6b7): an untracked .rs lints.
+
+        Pre-fix, the skip detected rust only in the tracked diffs, so a
+        fixture whose src/lib.rs was never git-added (porcelain non-empty,
+        index empty) hit the skip and exited 0 — exactly how the two
+        timeout/classification tests above were silently bypassing the very
+        lane they exist to verify, and how broken untracked code shipped
+        green. The lint lanes must run instead.
+        """
+        with tempfile.TemporaryDirectory(prefix="hilo-skip-untracked-") as tmp:
+            root = Path(tmp)
+            self._fixture(root)
+            env = self._working_stub_env(root)
+            self.assertEqual(
+                subprocess.run(("git", "init", "-q"), cwd=root).returncode, 0
+            )
+            result = self._run_gate(root, env)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn(self._SKIP_LINE, result.stdout)
+            # The lint lanes actually ran: the untracked rust surface is
+            # proven, not assumed (rust-analyzer leg precedes clippy).
+            self.assertIn("rust-lint: rust-analyzer ran:", result.stdout)
+            self.assertIn("rust-lint: clippy --workspace", result.stdout)
+            self.assertIn("running 0 tests", result.stdout)
+
+    def test_mixed_diff_with_staged_rust_never_skips(self):
+        """Board files in the change set never excuse a staged rust surface."""
+        with tempfile.TemporaryDirectory(prefix="hilo-skip-mixed-") as tmp:
+            root = Path(tmp)
+            self._fixture(root)
+            env = self._working_stub_env(root)
+            self.assertEqual(
+                subprocess.run(("git", "init", "-q"), cwd=root).returncode, 0
+            )
+            subprocess.run(("git", "add", "."), cwd=root, check=True)
+            self._dirty_board_file(root)
+            result = self._run_gate(root, env)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn(self._SKIP_LINE, result.stdout)
+            self.assertIn("rust-lint: rust-analyzer ran:", result.stdout)
+            self.assertIn("running 0 tests", result.stdout)
+
+    def test_clean_tree_gets_full_lint(self):
+        """guards.test_on_clean contract: a committed tree pays the full lint."""
+        with tempfile.TemporaryDirectory(prefix="hilo-skip-clean-") as tmp:
+            root = Path(tmp)
+            self._fixture(root)
+            env = self._working_stub_env(root)
+            self._commit_fixture(root)
+            result = self._run_gate(root, env)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn(self._SKIP_LINE, result.stdout)
+            self.assertIn("rust-lint: rust-analyzer ran:", result.stdout)
+            self.assertIn("rust-lint: clippy --workspace", result.stdout)
+            self.assertIn("running 0 tests", result.stdout)
+
     def test_clippy_warning_blocks_real_guard(self):
         repo = Path(__file__).resolve().parents[1]
         for tool in ("gitreins", "cargo", "git"):
