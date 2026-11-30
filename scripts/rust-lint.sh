@@ -105,9 +105,20 @@ cd "$REPO_ROOT"
 # tree (guards.test_on_clean full-tree runs) and any diff containing Rust
 # files always lint. The skip prints an explicit machine-readable line —
 # a visible skip, never a silent pass.
+#
+# DF-WARPFS-188 rework (tier-2 judge FAIL, history ddcde6b7): the Rust
+# surface was detected from the tracked diffs only (git diff --cached /
+# git diff), so a brand-new UNTRACKED .rs file never appeared there —
+# porcelain non-empty + empty rust_changed => skip fired and broken
+# untracked code shipped green (judge-proven live). The detection is UNIONed
+# with `git ls-files --others --exclude-standard`, which lists exactly the
+# files `git status --porcelain` reports as untracked: ignored paths
+# (target/, generated artifacts) still never trigger the lint, and a single
+# extra git call keeps the skip fast.
 if [ -n "$(git status --porcelain)" ]; then
     rust_changed="$(
-        { git diff --cached --name-only; git diff --name-only; } |
+        { git diff --cached --name-only; git diff --name-only;
+          git ls-files --others --exclude-standard; } |
             grep -E '(^|/)([^/]*\.rs|Cargo\.toml|Cargo\.lock|build\.rs)$' || true
     )"
     if [ -z "$rust_changed" ]; then
