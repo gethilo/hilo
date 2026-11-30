@@ -153,8 +153,13 @@ struct WindowTotals {
 /// report footer):
 /// 1. no records of any kind → `no-data` (an empty ledger is NEVER zeros
 ///    as success);
-/// 2. retraction rate > 10% (of calls; retractions with zero recorded calls
-///    read as 100%) or stale share > 50% → `damage-suspect`;
+/// 2. retraction rate > 10% (of calls; ORPHAN retractions with zero
+///    recorded calls read as 100%) or stale share > 50% →
+///    `damage-suspect`. DF-WARPFS-185: a window with NO retractions reads
+///    0% whatever its call count — the orphan-retraction branch must not
+///    paint a parity-only ledger (the recorded shape of worker
+///    grep-verification) as damage, or value-positive could never be
+///    reached through the parity path;
 /// 3. parity-verified rate >= 80% with at least one parity check →
 ///    `value-positive`;
 /// 4. everything else → `neutral`.
@@ -163,7 +168,9 @@ fn window_verdict(totals: &WindowTotals) -> &'static str {
     if totals.calls == 0 && totals.retractions == 0 && totals.parity_checks == 0 {
         return "no-data";
     }
-    let retraction_rate = if totals.calls > 0 {
+    let retraction_rate = if totals.retractions == 0 {
+        0.0
+    } else if totals.calls > 0 {
         pct(totals.retractions, totals.calls)
     } else {
         100.0
@@ -400,5 +407,34 @@ mod tests {
             ..WindowTotals::default()
         };
         assert_eq!(window_verdict(&no_parity), "neutral");
+
+        // DF-WARPFS-185: a parity-only window (worker grep-verification is
+        // recorded without accompanying usage records) is NOT damage — the
+        // orphan-retraction 100% branch fires only when there ARE
+        // retractions. 1/1 → value-positive; a mismatch alone → neutral.
+        let parity_only_match = WindowTotals {
+            parity_checks: 1,
+            parity_matched: 1,
+            ..WindowTotals::default()
+        };
+        assert_eq!(window_verdict(&parity_only_match), "value-positive");
+        let parity_only_80 = WindowTotals {
+            parity_checks: 5,
+            parity_matched: 4,
+            ..WindowTotals::default()
+        };
+        assert_eq!(window_verdict(&parity_only_80), "value-positive");
+        let parity_only_60 = WindowTotals {
+            parity_checks: 5,
+            parity_matched: 3,
+            ..WindowTotals::default()
+        };
+        assert_eq!(window_verdict(&parity_only_60), "neutral");
+        let parity_only_mismatch = WindowTotals {
+            parity_checks: 1,
+            parity_matched: 0,
+            ..WindowTotals::default()
+        };
+        assert_eq!(window_verdict(&parity_only_mismatch), "neutral");
     }
 }

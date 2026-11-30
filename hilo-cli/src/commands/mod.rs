@@ -11,6 +11,7 @@ pub mod ignore;
 pub mod init;
 pub mod meta;
 pub mod mount;
+pub mod parity;
 pub mod plugin;
 pub mod rollup;
 pub mod sandbox;

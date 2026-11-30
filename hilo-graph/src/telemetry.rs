@@ -319,6 +319,19 @@ pub fn append_parity(
     )
 }
 
+/// Append one already-built parity record (DF-WARPFS-185): the `hilo parity
+/// record` CLI verb builds the record once — so its `--json` form can echo
+/// the exact appended line — and hands it here. Same contract as
+/// [`append_record`]: the graph directory is NOT created here; errors are
+/// for the caller to treat as best-effort.
+///
+/// # Errors
+/// Any filesystem or serialization error, for the caller to treat as
+/// best-effort.
+pub fn append_parity_record(project_root: &Path, record: &ParityRecord) -> std::io::Result<()> {
+    append_line(project_root, record)
+}
+
 /// Read the ledger at `path` into typed records, tolerantly.
 ///
 /// Missing file → empty vec. Every line is parsed on its own: a malformed
@@ -722,6 +735,44 @@ mod tests {
                 assert_eq!(p.verb, "graph.impact");
                 assert_eq!(p.verifier, "worker-grep");
                 assert!(!p.matched);
+            }
+            other => panic!("expected a parity record, got {other:?}"),
+        }
+    }
+
+    // ───────────── DF-WARPFS-185: caller-built parity append helper ─────────
+
+    #[test]
+    fn append_parity_record_roundtrips_and_echoes_the_exact_line() {
+        let dir = outside_repo_tempdir();
+        let graph = dir.path().join(".vfs").join("graph");
+        std::fs::create_dir_all(&graph).unwrap();
+        let record = ParityRecord {
+            record_type: RECORD_TYPE_PARITY.to_string(),
+            verb: "graph.impact".to_string(),
+            ts_ms: now_ms(),
+            verifier: "grep".to_string(),
+            expected: "181".to_string(),
+            actual: "181".to_string(),
+            matched: true,
+        };
+        append_parity_record(dir.path(), &record).unwrap();
+
+        // The appended line is byte-for-byte the serialized record, so the
+        // CLI's --json echo describes exactly what landed in the ledger.
+        let raw = std::fs::read_to_string(telemetry_path(dir.path())).unwrap();
+        assert_eq!(raw.trim(), serde_json::to_string(&record).unwrap());
+
+        let records = read_ledger(&telemetry_path(dir.path()));
+        assert_eq!(records.len(), 1);
+        match &records[0] {
+            LedgerRecord::Parity(p) => {
+                assert_eq!(p.record_type, RECORD_TYPE_PARITY);
+                assert_eq!(p.verb, "graph.impact");
+                assert_eq!(p.verifier, "grep");
+                assert_eq!(p.expected, "181");
+                assert_eq!(p.actual, "181");
+                assert!(p.matched);
             }
             other => panic!("expected a parity record, got {other:?}"),
         }

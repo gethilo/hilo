@@ -15,8 +15,8 @@ use clap::{Parser, Subcommand};
 
 use crate::commands::plugin::PluginCommand;
 use crate::commands::{
-    audit, backend, classify, coverage_links, graph, ignore, init, meta, mount, plugin, rollup,
-    sandbox, serve, surfaces, telemetry, test_classes, value, wiring, workspace,
+    audit, backend, classify, coverage_links, graph, ignore, init, meta, mount, parity, plugin,
+    rollup, sandbox, serve, surfaces, telemetry, test_classes, value, wiring, workspace,
 };
 use crate::sync_direction;
 
@@ -76,6 +76,10 @@ enum Commands {
     /// project's telemetry ledger (DF-WARPFS-182).
     #[command(subcommand)]
     Value(value::ValueCommand),
+    /// Record an external verifier's parity check in the telemetry ledger —
+    /// the WRITE half of the value verdict's parity signal (DF-WARPFS-185).
+    #[command(subcommand)]
+    Parity(parity::ParityCommand),
 }
 
 #[derive(clap::Args)]
@@ -851,5 +855,15 @@ pub fn run() -> anyhow::Result<()> {
         // ledger — it deliberately appends nothing, so a report invocation
         // never pollutes the data it reports on.
         Commands::Value(value::ValueCommand::Report { window }) => value::run_report(&window),
+        // DF-WARPFS-185: the parity record verb is an EXPLICIT ledger writer
+        // (the write half of the value report's parity signal); a refused
+        // append fails the invocation loudly instead of vanishing.
+        Commands::Parity(parity::ParityCommand::Record {
+            expected,
+            actual,
+            verifier,
+            subject,
+            json,
+        }) => parity::run_record(&expected, &actual, &verifier, subject.as_deref(), json),
     }
 }

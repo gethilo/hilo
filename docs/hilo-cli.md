@@ -49,6 +49,8 @@ The `hilo` binary — entrypoint for all Hilo operations. Built with clap.
 | `hilo classify [--dry-run]` | Auto-classify all files (role/status/feature metadata) |
 | `hilo plugin list` | List loaded WASM plugins |
 | `hilo plugin load <path>` | Load a plugin |
+| `hilo value report [--window <DAYS>d]` | Aggregate the telemetry ledger (`.vfs/graph/telemetry.jsonl`) into per-verb weekly rows — calls, median duration, stale share, guessed-or-unresolved share, parity-verified rate, retractions — plus one window verdict (`value-positive` / `neutral` / `damage-suspect` / `no-data`) with the thresholds printed in the footer (DF-WARPFS-182). Pure reader: appends nothing |
+| `hilo parity record --expected <EXPECTED> --actual <ACTUAL> [--verifier <NAME>] [--subject <PATH>] [--json]` | Record one external verifier's parity check in the telemetry ledger — the write half of the value report's parity-verified rate (DF-WARPFS-185). Appends one parity record (the DF-WARPFS-182 schema) to `.vfs/graph/telemetry.jsonl` of the current project; `match` is derived from `--expected` vs `--actual`; `--subject` is recorded as the record's `verb` (the report's grouping key, default `manual`); `--json` prints the appended record as one machine-readable line. An append that cannot land (no `.vfs/graph/`, read-only ledger) exits non-zero naming the path — an explicit writer never silently drops a verification |
 
 ## Usage Examples
 

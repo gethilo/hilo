@@ -663,6 +663,18 @@ with the exact line to add if it is missing.
   it in `.vfs/plugins/` (execution is NOT IMPLEMENTED — DF-WARPFS-59: no
   declared hook ever fires; see `docs/hilo-plugins.md`)
 - `hilo plugin list` — list plugins discovered in `.vfs/plugins/`
+- `hilo value report [--window 7d]` — answer "is hilo providing value, or
+  chasing damage?" from the project's telemetry ledger
+  (`.vfs/graph/telemetry.jsonl`): per-verb weekly rows plus one window
+  verdict (`value-positive` / `neutral` / `damage-suspect` / `no-data`)
+  with its thresholds in the footer. Pure reader — appends nothing
+- `hilo parity record --expected <N> --actual <M> [--verifier grep]
+  [--subject src/main.rs] [--json]` — record one external verifier's
+  parity check (e.g. a worker's grep-verification of an impact answer) in
+  the same ledger; `match` is derived from expected vs actual. Records
+  with a >= 80% parity-verified rate push the window verdict to
+  value-positive; `--json` echoes the appended record as one JSON line
+  (DF-WARPFS-185)
 
 ## License
 
