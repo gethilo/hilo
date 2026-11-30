@@ -1,12 +1,12 @@
 # hilo-mcp — MCP Server
 
-A Model Context Protocol server that exposes 18 tools over stdio JSON-RPC 2.0.
+A Model Context Protocol server that exposes 20 tools over stdio JSON-RPC 2.0.
 Agents query the dependency graph, search semantically, read/write metadata, and
 manage backends and workspace files through MCP without file reads.
 
 **Crate:** `hilo-mcp`
 **Transport:** stdio — newline-delimited JSON-RPC 2.0 on stdin/stdout
-**Tools:** 18 — `hilo_mcp::tools::list_tools()`, the exact descriptor list `tools/list` returns
+**Tools:** 20 — `hilo_mcp::tools::list_tools()`, the exact descriptor list `tools/list` returns
 **Protocol version** (reported by `initialize`): `2024-11-05`
 
 ## Public API Surface
@@ -26,7 +26,7 @@ builder type and no `ToolRegistry`: `tools/list` is served directly from
 
 ## MCP Tools
 
-`tools/list` returns exactly 18 descriptors. The table below mirrors
+`tools/list` returns exactly 20 descriptors. The table below mirrors
 `hilo-mcp/src/tools/mod.rs` (and `hilo-mcp/tests/mcp_test.rs` keeps it that
 way).
 
@@ -50,6 +50,8 @@ way).
 | `vfs_sync_backend` | `{path}` | `{synced_files, errors, skipped_ignored}` | Sync the backend for a file; ignored/ephemeral paths report `skipped_ignored` |
 | `vfs_workspace_ephemeral` | `{path?}` | `{entries, total_bytes}` | List ephemeral (rebuildable/redownloadable) files in the workspace |
 | `vfs_workspace_wipe` | `{path?, dry_run?}` | `{removed, freed_bytes}` | Plan (`dry_run` defaults to true) or apply a wipe of ephemeral files |
+| `value_report` | `{window?}` | `{window_days, ledger, rows, excluded_old, totals, verdict, thresholds}` | The DF-WARPFS-182 value-vs-damage aggregation over `.vfs/graph/telemetry.jsonl` — per-verb/per-week rows (calls, median, stale share, guessed-or-unresolved share, parity rate, retractions; `mcp.*` verbs alongside `graph.*` verbs) plus the window verdict (`value-positive` / `neutral` / `damage-suspect` / `no-data`) with the thresholds attached. The same aggregation and verdict rule `hilo value report` prints |
+| `parity_record` | `{subject, expected, actual, verifier}` | `{recorded, type, verb, verifier, expected, actual, match}` | Append a DF-WARPFS-182 parity record — an external verifier's check of a served answer — to the telemetry ledger. `match` is derived: it is true when `actual` (trimmed) equals `expected` (trimmed). `value_report` then reports the parity-verified rate; the verdict reaches `value-positive` at >= 80% with at least one check |
 
 `Input` lists **every** property of the tool's `tools/list` `inputSchema`; a
 trailing `?` marks an argument that is *not* in the schema's `required` array,
@@ -97,3 +99,15 @@ initialized project, and the server names `hilo init` if the manifest is missing
 
 Set the rate limiting in the manifest (above): the server takes no
 command-line override for it.
+
+## DF-WARPFS-187 — MCP-surface telemetry + value/parity tools
+
+Every stdio `tools/call` invocation appends one per-invocation record to
+`.vfs/graph/telemetry.jsonl` with verb prefixed `mcp.` (see
+`hilo-mcp/src/telemetry.rs`); `value_report` and `parity_record` expose the
+DF-WARPFS-182 value aggregation and the parity write path as MCP tools.
+The stdio telemetry wrapper is best-effort by the DF-WARPFS-181 failure
+contract: a missing or read-only ledger never breaks an answer.
+
+ch:trace row=DF-WARPFS-187 spec=.coding-hermes/board/tasks.jsonl#DF-WARPFS-187 wave=warpfs-foreman-2026-11-30-17-20-36.json#rows[2] test=hilo-mcp/src/telemetry.rs::tests + hilo-mcp/tests/mcp_test.rs::stdio_tool_call_appends_a_ledger_record_with_every_field_populated doc=docs/hilo-mcp.md evidence=/home/kara/.hermes/cache/scratch/warpfs-187-probe/proj/run-log.txt witness=/home/kara/.hermes/cache/scratch/warpfs-187-probe/proj/responses.ndjson verdict=none
+

@@ -81,8 +81,8 @@ fn test_tools_list() {
         .expect("tools should be an array");
     assert_eq!(
         tools.len(),
-        18,
-        "expected exactly 18 tools, got {}",
+        20,
+        "expected exactly 20 tools, got {}",
         tools.len()
     );
 
@@ -107,6 +107,9 @@ fn test_tools_list() {
     assert!(names.contains(&"vfs_graph_audit"));
     assert!(names.contains(&"vfs_workspace_ephemeral"));
     assert!(names.contains(&"vfs_workspace_wipe"));
+    // DF-WARPFS-187: the telemetry value/parity surface.
+    assert!(names.contains(&"value_report"));
+    assert!(names.contains(&"parity_record"));
 }
 
 // -------------------------------------------------------------------------
@@ -140,7 +143,12 @@ fn documented_tools(doc: &str) -> Vec<DocumentedTool> {
     let mut tools = Vec::new();
     for line in doc.lines() {
         let line = line.trim();
-        if !line.starts_with("| `vfs_") {
+        // DF-WARPFS-187: the telemetry value/parity tools are not `vfs_*`
+        // — match them too so the mirror covers the whole surface.
+        if !(line.starts_with("| `vfs_")
+            || line.starts_with("| `value_report`")
+            || line.starts_with("| `parity_record`"))
+        {
             continue;
         }
         let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
@@ -2140,4 +2148,339 @@ fn test_confinement_backend_status_lenient_missing_in_tree_path() {
     assert_eq!(payload["backend"], "local-only");
     assert_eq!(payload["cache_hit"], false);
     assert_eq!(payload["last_synced"], "not found on disk (unmanaged path)");
+}
+
+// =========================================================================
+// DF-WARPFS-187 — MCP-surface telemetry + value/parity tools
+// =========================================================================
+//
+// The stdio `tools/call` dispatch appends one per-invocation ledger record
+// per call (verb prefixed `mcp.`), the `value_report` tool answers the
+// DF-WARPFS-182 aggregation over the same ledger, and `parity_record`
+// appends a parity record the same aggregation reads back. The ledger lives
+// in `.vfs/graph/telemetry.jsonl` relative to the process CWD, so these
+// tests run in the throwaway-CWD graph fixture (holding cwd_test_lock).
+
+/// The ledger path of the fixture's project root.
+fn fixture_ledger_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(".vfs/graph/telemetry.jsonl")
+}
+
+/// One `tools/call` with the given tool name and arguments object.
+fn tools_call(tool: &str, arguments: &str) -> serde_json::Value {
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":187,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
+    );
+    rpc(&req)
+}
+
+/// A stdio tool call appends exactly one ledger record with verb `mcp.<tool>`
+/// and every schema field populated (DF-WARPFS-187 acceptance arm a).
+#[test]
+fn stdio_tool_call_appends_a_ledger_record_with_every_field_populated() {
+    let _fx = CwdGraphFixture::new();
+    let _ = std::fs::remove_file(fixture_ledger_path());
+
+    let resp = tools_call("vfs_graph_stats", "{}");
+    assert!(
+        resp.get("error").is_none(),
+        "stats must keep answering: {resp}"
+    );
+
+    let raw = std::fs::read_to_string(fixture_ledger_path()).expect("ledger written");
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("each ledger line is JSON"))
+        .collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "exactly one record per tool call, got: {raw}"
+    );
+    let record = &records[0];
+    assert_eq!(record["verb"], "mcp.vfs_graph_stats");
+    assert_eq!(
+        record["version"],
+        hilo_graph::telemetry::TELEMETRY_SCHEMA_VERSION
+    );
+    assert!(
+        record["duration_ms"].is_u64(),
+        "duration_ms must be populated: {record}"
+    );
+    assert!(
+        record["resolution_class"].is_object(),
+        "resolution_class must be populated: {record}"
+    );
+    assert!(
+        record["unresolved_count"].is_u64(),
+        "unresolved_count must be populated: {record}"
+    );
+    assert!(
+        record["freshness_state"].is_string(),
+        "freshness_state must be populated: {record}"
+    );
+    assert_eq!(record["answer_shape"], "json", "{record}");
+    assert!(
+        record["ts_ms"].is_u64(),
+        "records are timestamped: {record}"
+    );
+
+    // Every tool call gets its own record: a second call appends a second.
+    let _ = tools_call("vfs_graph_untested", "{}");
+    let raw = std::fs::read_to_string(fixture_ledger_path()).unwrap();
+    assert_eq!(raw.lines().count(), 2, "two calls → two records");
+}
+
+/// The impact answer's consulted rows are classified from the serialized
+/// answer: the subject row (scope=self) is an anchor, not a consulted edge,
+/// and the file row lands in the exact_file class (CLI parity).
+#[test]
+fn stdio_impact_call_records_the_consulted_rows_resolution_mix() {
+    use hilo_metadata::inventory::Edge;
+
+    let _fx = CwdGraphFixture::new();
+    let _ = std::fs::remove_file(fixture_ledger_path());
+    {
+        let db = CwdGraphFixture::graph_db(&_fx);
+        db.insert_edges(&[Edge {
+            from: "src/api.rs".into(),
+            to: "src/core.rs".into(),
+            rel: "imports".into(),
+            provenance: "ast_exact".into(),
+            confidence: 1.0,
+            granularity: "file".to_string(),
+        }])
+        .unwrap();
+    }
+
+    let resp = tools_call("vfs_graph_impact", r#"{"path":"src/core.rs"}"#);
+    assert!(
+        resp.get("error").is_none(),
+        "impact must keep answering: {resp}"
+    );
+
+    let raw = std::fs::read_to_string(fixture_ledger_path()).unwrap();
+    let record: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    assert_eq!(record["verb"], "mcp.vfs_graph_impact");
+    // review_set = [self (skipped), api.rs (ast_exact file endpoint)] —
+    // exactly one exact_file row, subject NOT counted.
+    assert_eq!(
+        record["resolution_class"]["exact_file"], 1,
+        "the subject row is an anchor and must not be counted: {record}"
+    );
+    assert_eq!(record["resolution_class"]["guessed"], 0, "{record}");
+    assert_eq!(record["answer_shape"], "json");
+}
+
+/// A failed tool call still records with answer_shape=error (the CLI
+/// wrapper's failed-verb contract), and the failure itself propagates
+/// unchanged.
+#[test]
+fn stdio_failed_tool_call_still_records_with_error_shape() {
+    let _fx = CwdGraphFixture::new();
+    let _ = std::fs::remove_file(fixture_ledger_path());
+
+    let resp = tools_call("vfs_graph_related", r#"{"path":"no/such/file_187.rs"}"#);
+    assert_eq!(resp["error"]["code"], -32603, "{resp}");
+
+    let raw = std::fs::read_to_string(fixture_ledger_path()).unwrap();
+    let record: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    assert_eq!(record["verb"], "mcp.vfs_graph_related");
+    assert_eq!(record["answer_shape"], "error", "{record}");
+}
+
+/// AC (d): a read-only ledger never breaks the answer — the tool returns
+/// its correct answer byte-unchanged and the ledger file is untouched.
+#[test]
+fn readonly_ledger_never_breaks_the_stdio_answer() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _fx = CwdGraphFixture::new();
+    // Seed one record so the before/after comparison is non-trivial.
+    let _ = tools_call("vfs_graph_stats", "{}");
+    let ledger = fixture_ledger_path();
+    let before = std::fs::read_to_string(&ledger).unwrap();
+    let mut perms = std::fs::metadata(&ledger).unwrap().permissions();
+    perms.set_mode(0o444);
+    std::fs::set_permissions(&ledger, perms).unwrap();
+
+    let resp = tools_call("vfs_graph_stats", "{}");
+
+    // Restore before assertions so cleanup cannot wedge on a read-only file.
+    let mut perms = std::fs::metadata(&ledger).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&ledger, perms).unwrap();
+
+    let payload = tool_payload(&resp);
+    assert_eq!(
+        payload["total_edges"], 0,
+        "answer correct under a dead ledger: {resp}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ledger).unwrap(),
+        before,
+        "a refused append must write nothing"
+    );
+}
+
+/// AC (b): the MCP value_report tool returns the same verdict JSON the CLI
+/// prints — the seeded ledger (4/5 parity matches on graph.impact usage)
+/// verdicts value-positive with the 80% threshold printed alongside, and the
+/// mcp.* verb rows sit in the SAME table (AC e's aggregation arm).
+#[test]
+fn value_report_tool_answers_the_verdict_with_mcp_and_graph_verbs() {
+    let _fx = CwdGraphFixture::new();
+    let ledger = fixture_ledger_path();
+    let _ = std::fs::remove_file(&ledger);
+
+    let now = hilo_graph::telemetry::now_ms();
+    let graph_dir = std::path::Path::new(".vfs/graph");
+    for verb in ["graph.impact", "mcp.vfs_graph_impact"] {
+        let record = hilo_graph::telemetry::TelemetryRecord {
+            version: hilo_graph::telemetry::TELEMETRY_SCHEMA_VERSION,
+            verb: verb.to_string(),
+            duration_ms: 10,
+            resolution_class: hilo_graph::telemetry::ResolutionMix::default(),
+            unresolved_count: 0,
+            freshness_state: hilo_graph::telemetry::FRESHNESS_FRESH.to_string(),
+            answer_shape: "json".to_string(),
+            ts_ms: Some(now),
+        };
+        hilo_graph::telemetry::append_record(std::path::Path::new("."), &record).unwrap();
+    }
+    // 4 matched + 1 mismatched parity check on graph.impact → exactly 80%.
+    for matched in [true, true, true, true, false] {
+        hilo_graph::telemetry::append_parity(
+            std::path::Path::new("."),
+            "graph.impact",
+            "worker-grep",
+            "181",
+            if matched { "181" } else { "999" },
+            matched,
+        )
+        .unwrap();
+    }
+    let _ = graph_dir;
+
+    let resp = tools_call("value_report", "{}");
+    assert!(
+        resp.get("error").is_none(),
+        "value_report must keep answering: {resp}"
+    );
+    let payload = tool_payload(&resp);
+
+    // The verdict rule: exactly 80% parity-verified with >= 1 check →
+    // value-positive (the CLI prints the same verdict for the same ledger).
+    assert_eq!(payload["verdict"], "value-positive", "{payload}");
+    assert_eq!(payload["totals"]["parity_checks"], 5);
+    assert_eq!(payload["totals"]["parity_matched"], 4);
+    assert_eq!(payload["totals"]["calls"], 2, "{payload}");
+    assert_eq!(
+        payload["thresholds"]["value_positive_parity_verified_at_least_pct"], 80.0,
+        "the thresholds travel with the verdict (self-describing): {payload}"
+    );
+    assert_eq!(payload["window_days"], 7);
+    assert!(
+        payload["ledger"]
+            .as_str()
+            .unwrap()
+            .ends_with("telemetry.jsonl"),
+        "{payload}"
+    );
+
+    // mcp.* verbs alongside graph.* verbs in ONE table (AC e's arm).
+    let rows = payload["rows"].as_object().unwrap();
+    assert!(
+        rows.keys().any(|k| k.starts_with("mcp.vfs_graph_impact ")),
+        "the mcp.* verb row must be present: {rows:?}"
+    );
+    assert!(
+        rows.keys().any(|k| k.starts_with("graph.impact ")),
+        "the graph.* verb row must be present: {rows:?}"
+    );
+}
+
+/// A malformed window is a loud error naming the accepted forms (never a
+/// silent default).
+#[test]
+fn value_report_rejects_a_malformed_window_loudly() {
+    let _fx = CwdGraphFixture::new();
+    let resp = tools_call("value_report", r#"{"window":"7w"}"#);
+    let err = resp
+        .get("error")
+        .expect("a malformed window must be an error");
+    let message = err["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("7w") && message.contains("7d"),
+        "the error must name the rejected value and the accepted forms: {message}"
+    );
+}
+
+/// AC (c): the parity_record tool appends a record the value-report
+/// aggregation reads back — 1/1 match on mcp.vfs_graph_impact.
+#[test]
+fn parity_record_round_trips_through_the_value_report_aggregation() {
+    let _fx = CwdGraphFixture::new();
+    let _ = std::fs::remove_file(fixture_ledger_path());
+
+    // A matching check and a mismatched one on the same subject.
+    let ok = tools_call(
+        "parity_record",
+        r#"{"subject":"mcp.vfs_graph_impact","expected":"dependents:1","actual":"dependents:1","verifier":"worker-grep"}"#,
+    );
+    let payload = tool_payload(&ok);
+    assert_eq!(payload["recorded"], true, "{ok}");
+    assert_eq!(payload["match"], true, "{payload}");
+    assert_eq!(payload["type"], "parity", "{payload}");
+    assert_eq!(payload["verb"], "mcp.vfs_graph_impact");
+
+    let bad = tools_call(
+        "parity_record",
+        r#"{"subject":"mcp.vfs_graph_impact","expected":"dependents:2","actual":"dependents:1","verifier":"worker-grep"}"#,
+    );
+    assert_eq!(tool_payload(&bad)["match"], false, "{bad}");
+
+    // The appended records are readable through the shared reader — the
+    // exact surface `hilo value report` consumes.
+    let ledger = hilo_graph::telemetry::read_ledger(&fixture_ledger_path());
+    let parity: Vec<_> = ledger
+        .iter()
+        .filter_map(|r| match r {
+            hilo_graph::telemetry::LedgerRecord::Parity(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parity.len(), 2, "both parity checks landed: {parity:?}");
+    assert_eq!(parity[0].verifier, "worker-grep");
+    assert!(parity[0].matched);
+    assert!(!parity[1].matched);
+
+    // And the aggregation reads them back (1/2 parity → neutral verdict).
+    let resp = tools_call("value_report", "{}");
+    let report = tool_payload(&resp);
+    assert_eq!(report["totals"]["parity_checks"], 2, "{report}");
+    assert_eq!(report["totals"]["parity_matched"], 1);
+    assert_eq!(
+        report["verdict"], "neutral",
+        "1/2 parity is below the 80% bar: {report}"
+    );
+}
+
+/// Missing or empty arguments are loud protocol errors.
+#[test]
+fn parity_record_rejects_missing_and_empty_arguments() {
+    let _fx = CwdGraphFixture::new();
+    for args in [
+        r#"{"expected":"a","actual":"a","verifier":"v"}"#, // missing subject
+        r#"{"subject":"s","actual":"a","verifier":"v"}"#,  // missing expected
+        r#"{"subject":"s","expected":"a","actual":"a"}"#,  // missing verifier
+        r#"{"subject":"","expected":"a","actual":"a","verifier":"v"}"#, // empty subject
+    ] {
+        let resp = tools_call("parity_record", args);
+        assert!(
+            resp.get("error").is_some(),
+            "args {args} must be rejected: {resp}"
+        );
+        assert_eq!(resp["error"]["code"], -32603);
+    }
 }

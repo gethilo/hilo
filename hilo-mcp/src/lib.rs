@@ -11,3 +11,4 @@ pub mod rate_limiter;
 pub mod server;
 pub mod telemetry;
 pub mod tools;
+pub mod value_report;

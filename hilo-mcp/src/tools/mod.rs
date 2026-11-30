@@ -1,6 +1,6 @@
 //! Tool definitions and dispatch for the Hilo MCP server.
 //!
-//! Eighteen tools are exposed:
+//! Twenty tools are exposed:
 //! - `vfs_get_metadata`     — read Hilo xattrs for a file
 //! - `vfs_set_metadata`     — write Hilo xattr for a file
 //! - `vfs_graph_related`    — find related files via the dependency graph
@@ -19,6 +19,8 @@
 //! - `vfs_sync_backend`     — sync the backend for a file
 //! - `vfs_workspace_ephemeral` — list ephemeral (rebuildable) files
 //! - `vfs_workspace_wipe`   — plan or apply a wipe of ephemeral files
+//! - `value_report`         — the DF-WARPFS-182 value-vs-damage verdict over the telemetry ledger
+//! - `parity_record`        — append an external verifier's parity check to the telemetry ledger
 //!
 //! Every tool argument that reaches the filesystem is confined to the
 //! workspace root (DF-WARPFS-139): absolute host paths, `..` escapes and
@@ -299,6 +301,52 @@ pub fn list_tools() -> Vec<Tool> {
                 }
             }),
         },
+        // DF-WARPFS-187: the telemetry value/parity surface. Both tools read
+        // and write the SAME `.vfs/graph/telemetry.jsonl` ledger the CLI
+        // verbs and the serve --http /metrics endpoint use, so MCP usage,
+        // CLI usage and grep-verified parity all show up in one value
+        // report (mcp.* verbs alongside graph.* verbs).
+        Tool {
+            name: "value_report".into(),
+            description: concat!(
+                "Aggregate the telemetry ledger into the value-vs-damage verdict, per verb and week. ",
+                "Reads .vfs/graph/telemetry.jsonl (usage, retraction and parity records; mcp.* and ",
+                "graph.* verbs in one table) and returns rows with calls, median duration, stale ",
+                "share, guessed-or-unresolved share, parity rate and retractions, plus the window ",
+                "verdict (value-positive / neutral / damage-suspect / no-data) with the thresholds ",
+                "printed alongside — the same aggregation and verdict rule `hilo value report` prints."
+            )
+            .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string", "description": "Look-back window: '<days>d' (e.g. 7d, default), 14d, 30d"}
+                }
+            }),
+        },
+        Tool {
+            name: "parity_record".into(),
+            description: concat!(
+                "Record an external verifier's check of a served answer into the telemetry ledger ",
+                "(a DF-WARPFS-182 parity record). Arguments: subject (the verb whose answer was ",
+                "verified, e.g. graph.impact or mcp.vfs_graph_impact), expected (the text the ",
+                "verifier looked for), actual (what the answer contained), verifier (free-form ",
+                "identifier, e.g. 'worker-grep'). The record matches when actual (trimmed) equals ",
+                "expected (trimmed); value_report then reports the parity-verified rate and the ",
+                "verdict can reach value-positive at >= 80%."
+            )
+            .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "subject": {"type": "string", "description": "The verb whose answer was verified (e.g. 'graph.impact')"},
+                    "expected": {"type": "string", "description": "The text the verifier looked for"},
+                    "actual": {"type": "string", "description": "What the answer actually contained"},
+                    "verifier": {"type": "string", "description": "Free-form verifier identifier (e.g. 'worker-grep')"}
+                },
+                "required": ["subject", "expected", "actual", "verifier"]
+            }),
+        },
     ]
 }
 
@@ -330,6 +378,8 @@ pub fn call_tool(name: &str, arguments: &serde_json::Value) -> McpResult<serde_j
         "vfs_sync_backend" => sync_backend(arguments),
         "vfs_workspace_ephemeral" => workspace_ephemeral(arguments),
         "vfs_workspace_wipe" => workspace_wipe(arguments),
+        "value_report" => value_report(arguments),
+        "parity_record" => parity_record(arguments),
         other => Err(McpError::Protocol(format!("Unknown tool: {other}"))),
     }
 }
@@ -1393,5 +1443,74 @@ fn workspace_wipe(arguments: &serde_json::Value) -> McpResult<serde_json::Value>
         "removed_truncated": total_removed > REMOVED_CAP,
         "freed_bytes": freed_bytes,
         "dry_run": dry_run,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry value/parity tools (DF-WARPFS-187)
+// ---------------------------------------------------------------------------
+
+/// `value_report` — the DF-WARPFS-182 value-vs-damage aggregation over the
+/// project's telemetry ledger, as JSON.
+///
+/// The aggregation logic is the ported CLI `hilo value report`
+/// implementation ([`crate::value_report`]); the ledger is the same
+/// `.vfs/graph/telemetry.jsonl` the CLI verbs, the stdio telemetry wrapper
+/// and `serve --http`'s `/metrics` all use, so the answer sees `mcp.*`
+/// verbs alongside `graph.*` verbs in one table. A malformed `window`
+/// argument is a loud error naming the accepted forms.
+fn value_report(arguments: &serde_json::Value) -> McpResult<serde_json::Value> {
+    let window = arguments["window"].as_str().unwrap_or("7d");
+    let root = crate::telemetry::telemetry_root();
+    let report = crate::value_report::build_report(&root, window).map_err(McpError::Protocol)?;
+    serde_json::to_value(&report).map_err(McpError::from)
+}
+
+/// `parity_record` — append one DF-WARPFS-182 parity record to the project's
+/// telemetry ledger.
+///
+/// Arguments (all required): `subject` (the verb whose answer was verified —
+/// stored as the record's `verb`), `expected`, `actual`, `verifier`. The
+/// record's `match` flag is derived here: the check matches when `actual`
+/// (trimmed) equals `expected` (trimmed) — the same arithmetic the
+/// number-shaped CLI form (`--expected 181 --actual 181`) implies.
+///
+/// Unlike the per-invocation usage telemetry (best-effort by contract), the
+/// parity record IS this tool's deliverable, so an append failure is an
+/// honest `-32603` error, never a silently dropped verification.
+fn parity_record(arguments: &serde_json::Value) -> McpResult<serde_json::Value> {
+    let subject = arguments["subject"]
+        .as_str()
+        .ok_or_else(|| McpError::Protocol("missing 'subject' argument".into()))?;
+    let expected = arguments["expected"]
+        .as_str()
+        .ok_or_else(|| McpError::Protocol("missing 'expected' argument".into()))?;
+    let actual = arguments["actual"]
+        .as_str()
+        .ok_or_else(|| McpError::Protocol("missing 'actual' argument".into()))?;
+    let verifier = arguments["verifier"]
+        .as_str()
+        .ok_or_else(|| McpError::Protocol("missing 'verifier' argument".into()))?;
+
+    if subject.trim().is_empty() {
+        return Err(McpError::Protocol("'subject' must not be empty".into()));
+    }
+    if verifier.trim().is_empty() {
+        return Err(McpError::Protocol("'verifier' must not be empty".into()));
+    }
+
+    let matched = actual.trim() == expected.trim();
+    let root = crate::telemetry::telemetry_root();
+    hilo_graph::telemetry::append_parity(&root, subject, verifier, expected, actual, matched)
+        .map_err(|e| McpError::Protocol(format!("failed to append the parity record: {e}")))?;
+
+    Ok(serde_json::json!({
+        "recorded": true,
+        "type": hilo_graph::telemetry::RECORD_TYPE_PARITY,
+        "verb": subject,
+        "verifier": verifier,
+        "expected": expected,
+        "actual": actual,
+        "match": matched,
     }))
 }
