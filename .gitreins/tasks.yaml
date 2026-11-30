@@ -3175,7 +3175,8 @@ tasks:
     4/5 seeded parity shows 80% and verdict value-positive, 3/5 shows 60% and not
     value-positive; unit tests cover matched computation and the ledger round-trip
   status: in_progress
-  created_at: '2026-11-30T09:46:38.094420+00:00'
+  created_at: '2026-11-30T18:31:01.499212+00:00'
+  completed_at: '2026-11-30T18:31:03.514751+00:00'
 - id: DF-WARPFS-183
   title: '[P1] Incremental graph warm git-native dirty set'
   criteria:
