@@ -1,0 +1,27 @@
+Pre-compute the dependency graph by parsing all source files.
+
+Optional batch warmup for CI or power users. Queries (`related`, `impact`) are JIT — they auto-parse files on first access and do NOT require `warm` first.
+
+Discovery prunes dependency, cache, vendor, and hidden paths by default. Override a pruning decision with `graph.include_paths` in `.vfs/manifest.yaml` or `manifest.yaml`. `.hiloignore` controls backend sync and does not override graph discovery.
+
+Every warm also RECONCILES removals (DF-WARPFS-170): a row whose file no longer exists — or which its source file no longer emits — is pruned from `edges.jsonl` and from the DuckDB cache, so a dependency you removed stops being reported as a live dependent. `--changed` and `--language` warms still prune deleted files, but not rows for removed imports (those passes derive only the files they re-parse).
+
+Requires a Hilo project root: run `hilo init` first if this directory has no manifest. Without one, warm exits non-zero naming that command instead of leaving a partial `.vfs/graph/` behind.
+
+Usage: hilo graph warm [OPTIONS]
+
+Options:
+      --workspace
+          Detect cross-repo imports using the workspace manifest. When set, import paths that resolve to files in another workspace repo are flagged as `external:repo-name:path` edges
+
+      --language <LANGUAGE>
+          Only parse files of a specific language (e.g. "rust", "python", "go"). When omitted, all supported languages are scanned
+
+      --changed
+          Only parse files changed since the last `graph warm` (mtime-based). Used by the post-commit hook for incremental updates
+
+      --allow-home
+          Allow HOME (or its canonical equivalent) as the project root. Without this flag `graph warm` refuses to walk the home directory
+
+  -h, --help
+          Print help (see a summary with '-h')

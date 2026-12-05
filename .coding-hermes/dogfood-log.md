@@ -2420,3 +2420,72 @@ Verdict: UNKNOWN-VALUE for target d2326e4; real-use probe used an older dirty bi
 ## 2026-12-05 — warpfs-dogfood-2026-12-05-21-16-09
 
 Verdict: UNKNOWN for target 9759269d8bbcc7257b4983381190522719f5a919. Consumer walk used an older dirty binary; clean target build exceeded 120 seconds. Fresh bunker battery is RUNNING on bunker-mvp agent 1edd9850; install and teardown are unverified. No new finding rows. Details and timing limitations: docs/dogfood-warpfs-2026-12-05-211609.md. Usage guidance: docs/dogfood-warpfs-2026-12-05-211609-usage.md. Durable battery handoff: /home/kara/.hermes/qa/evidence/warpfs-dogfood-20261205-211609/HANDOFF.txt.
+
+## 2026-12-05 — warpfs dogfood: HEAD-built real-use walk, install leg PASS, two trust defects
+
+Tick `warpfs-dogfood-2026-12-05-20-26-06` (fired 20:26:06Z; this entry is its only delivery). Target
+`/home/kara/warpfs` (product hilo). Tested product tree 9759269 on product paths: HEAD had moved to
+d20c791 by closeout (sibling tick `warpfs-dogfood-2026-12-05-21-16-09`'s record-only commit —
+dogfood-log.md, docs/dogfood-*, skills/hilo-usage/SKILL.md); `git diff 9759269..d20c791` touches no
+product path, so every measurement below binds to the current product.
+
+**Verdict: PROMISING-BUT-ROUGH (🟡) for the agent-facing query promise.** The plumbing is real and
+fast; two trust defects in the freshness/JIT messaging would mislead an agent mid-edit.
+
+Binary provenance: built from `git archive 9759269` on a bare dedi-2 agent through the README no-sudo
+path — rc=0 in 23m03s, 6.1 GB peak, stripped to 127 MB, no libfuse3 link; sha256
+`2ce227bd481580ab08bb45d155eef37d552d981a7f40ba184d238b225aed21ff` (agent copy == probe copy).
+Install leg PASSED on a bare agent with no sudo and no pkg-config; agent destroyed after the pull.
+
+Real-use corpus: crier snapshot 087e050 (825 Go files / 892 discovered), copied to scratch, one
+commit. All probes in scratch; the checkout was never modified.
+
+Measured (cold then warm, same command): `init` 0.01 s; cold `graph warm` 5.82 s / 12,209 edges /
+889 files; no-change warm 2.09 s `[all cached]`; one-file edit warm 1.97 s printing
+`incremental: 1 modified … Go=1`; commit-then-warm 1.91 s with the HEAD-moved reconciliation warning;
+touch-only warm 1.88 s, no re-parse. Queries: stats 0.06, impact file 0.41, impact pkg 0.38, related
+0.06, search 0.09, understand 0.20, untested 0.04, module 0.04, audit 1.25. Time to first
+blast-radius answer ≈ 6.4 s. MCP stdio: initialize / tools-list (20 tools incl. value_report and
+parity_record) / one vfs_graph_impact call, all valid, stdout pure JSON-RPC. `serve --http` answers
+/health + /metrics on a free port and exits 1 loudly when the port is taken (default 8766 was already
+held by the pre-solve lab on this host — client curl got a *different* service's JSON, which is why
+the bind check matters). `meta --set/--get` round-trips.
+
+Findings filed (both new, P2):
+- **DF-WARPFS-189** — `graph warm --help`, `hilo-cli/src/commands/graph.rs:3-5,44` and
+  `docs/performance.md:53` claim queries are JIT and warm is never required, but on an init-only
+  project `impact`, `stats`, `module`, `untested` all exit 1 "No complete graph warm found"
+  (require_completed_warm at graph.rs:2530, called from :2157/:2582/:4280/:4427). PERF-018 accepts
+  that runtime behavior in its own criteria, so the docs claim had no owner.
+- **DF-WARPFS-190** — after a warm that parsed an uncommitted file, every `graph related`/`impact`
+  warns "graph is out of date … run a full `hilo graph warm`"; three warms and a `graph clean` full
+  rebuild do not clear it, only `git commit` does. Cause: freshness.rs:221-226 compares against HEAD
+  only; the ledger never records the dirty set the warm ingested.
+
+Not re-filed: the `File census` "260 > 256 means the graph predates the last warm" sentence after two
+consecutive warms on the product's own tree (8 languages) — owned by **DF-WARPFS-43-R2**, same
+mechanism (all edge sources vs import-contributing files); this run adds a fresh reproduction at
+9759269 to that class.
+
+No PERF row: nothing slow enough to feel (see numbers above). PERF-018's "no incremental path,
+59.6 s" premise is now stale for this tree — incremental warm landed and cold warm measured 5.82 s;
+PERF-019's three-freshness-pass tax is real but millisecond-scale per query.
+
+Deliberately not walked: FUSE mount, S3/git backends, plugin runtime, workspace wipe — unchanged
+surfaces already owned by DF-WARPFS-70/156/176 and the COV chain rows (DF-WARPFS-159). No row for the
+`serve --help` line "20 vfs_* tools" (only 18 are vfs_-prefixed; value_report/parity_record are not) —
+wording nit recorded here, not worth a dispatch.
+
+Sibling discrepancy disclosed: the 21-16-09 tick's log entry and skill caution say the target build
+"exceeded 120 seconds" and that results came from an older dirty binary; this delivery built and ran
+the current-HEAD tree, so its numbers supersede that caution for the read path. Its `bunker-qa.sh`
+battery (bunker-mvp agent 1edd9850, launched 21:32:08Z, tested source 9759269) was still running at
+closeout; its fresh-install/tests cells are not graded here and its handoff file remains the
+collector's pointer.
+
+Left behind: `docs/dogfood/2026-12-05-integration.md` (integration report), the usage skill section
+"2026-12-05 verified walk" in `skills/hilo-usage/SKILL.md`, and evidence under
+`.coding-hermes/evidence/warpfs-dogfood-2026-12-05-20-26-06/` (timings JSONL, JIT census, freshness
+reproduction, install-leg log, warm --help copy, MCP transcript). Scratch tree:
+`/home/kara/.hermes/cache/scratch/dogfood-warpfs-2026-12-05-20-26-06/`.
+Scope note: this is a test corpus (crier snapshot) and a scratch project; no live data was touched.

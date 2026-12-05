@@ -1,0 +1,22 @@
+{"op":"init_cold","wall_s":0.01,"maxrss_kb":14136,"rc":0}
+{"op":"warm_cold","wall_s":5.82,"maxrss_kb":115280,"rc":0}
+{"op":"warm_noop","wall_s":2.09,"maxrss_kb":79448,"rc":0}
+{"op":"stats_warm1","wall_s":0.06,"maxrss_kb":51176,"rc":0}
+{"op":"impact_file_warm1","wall_s":0.41,"maxrss_kb":44840,"rc":0}
+{"op":"impact_pkg_warm1","wall_s":0.38,"maxrss_kb":44000,"rc":0}
+{"op":"related_file_warm1","wall_s":0.06,"maxrss_kb":41780,"rc":0}
+{"op":"related_rev_warm1","wall_s":0.06,"maxrss_kb":42868,"rc":0}
+{"op":"search_warm1","wall_s":0.09,"maxrss_kb":55032,"rc":0}
+{"op":"understand_warm1","wall_s":0.20,"maxrss_kb":57952,"rc":0}
+{"op":"untested_warm1","wall_s":0.04,"maxrss_kb":44316,"rc":0}
+{"op":"module_warm1","wall_s":0.04,"maxrss_kb":42800,"rc":0}
+{"op":"audit_warm1","wall_s":1.25,"maxrss_kb":44244,"rc":0}
+{"op":"warm_one_edit","wall_s":1.97,"maxrss_kb":94104,"rc":0}
+{"op":"warm_after_commit","wall_s":1.91,"maxrss_kb":93808,"rc":0}
+{"op":"warm_noop2","wall_s":1.90,"maxrss_kb":78672,"rc":0}
+{"op":"warm_touch_only","wall_s":1.88,"maxrss_kb":79936,"rc":0}
+Command exited with non-zero status 1
+{"op":"impact_missing","wall_s":0.07,"maxrss_kb":41448,"rc":1}
+Command exited with non-zero status 1
+{"op":"related_missing","wall_s":0.06,"maxrss_kb":39748,"rc":1}
+{"op":"search_noresults","wall_s":0.11,"maxrss_kb":54148,"rc":0}

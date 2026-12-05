@@ -1,0 +1,39 @@
+Install leg — ephemeral bunker agent, documented no-sudo path — tick warpfs-dogfood-2026-12-05-20-26-06
+Source: `git archive HEAD` of 9759269 into scratch (699 files, 21 MB) — the same tree as this tick's
+HEAD d20c791 on product paths (that commit's diff is record-only: dogfood-log.md, docs/, skills/).
+
+Host selection (bunker status --all, 16:41Z):
+  bunker-drs-01 ONLINE 0/20 agents — spawn FAILED at stage slice-limits:
+    "containment landing did not converge within 40 reads: containment landing:
+     memory.swap.max = \"max\", want \"0\" (bar swap)"
+  dedi-2 ONLINE 1/50 agents — spawn OK.
+
+Agent: warpfs-dogfood-1205 on dedi-2 (TTL 6h, cpu 6.0, memory 8 GiB), 64 cores, 1.3 TB free.
+Bare-image facts (bunker exec): pkg-config ABSENT, cargo/rustc ABSENT, cc/gcc/make/perl present.
+README path used (docs/getting-started.md "No sudo? Install without root"):
+  curl https://sh.rustup.rs | sh -s -- --profile minimal -y      # rustup, no root
+  CARGO_BUILD_JOBS=6 cargo build --release -p hilo-cli --no-default-features
+  (8 GiB agent, so jobs capped; OpenSSL is vendored by default since QA-WARPFS-23)
+
+Result: BUILD_RC=0
+  WALL=1382.75 s (23m02.8s of cargo work; script wall 23m), MAXRSS_KB=6,258,012 (~6.1 GB)
+  artefact target/release/hilo 1,481,628,448 B (unstripped) -> 127,425,688 B after `strip`
+  ldd: no libfuse3 link (pure-Rust FUSE, as documented)
+  `hilo --version` -> hilo 0.4.1, build: unknown, built 2026-12-05T21:25:48Z
+    (build stamp says "unknown" because git archive carries no .git; expected for an archive install)
+
+Post-install smoke on the agent (same binary, hilo source tree as corpus, 283 discovered files):
+  hilo init    -> Initialized Hilo ... ("warning: .git/ not found — skipping git hook installation")
+  hilo graph warm -> rc=0, WALL=5.76 s, 3509 edges, plus 7 "parse recovered: <file> — syntax errors
+                     (direct recovery)" lines (disclosed recovery, not silent)
+  hilo graph stats -> Total files discovered 283 / with edges 260
+
+Verdict: install leg PASSED on a bare agent with no sudo and no pkg-config, following the documented
+no-sudo command verbatim. This is not the bunker-qa.sh battery: a sibling dogfood tick
+(warpfs-dogfood-2026-12-05-21-16-09) left that battery RUNNING on bunker-mvp agent 1edd9850 (launched
+2026-12-05T21:32:08Z); its fresh-install/tests cells are still open there, and its own handoff says
+install was unverified. This tick's evidence closes the installability question for the documented
+path; it does not grade the battery's cells.
+
+The binary used for the real-use probe is this build, pulled after strip and identity-checked:
+  sha256 2ce227bd481580ab08bb45d155eef37d552d981a7f40ba184d238b225aed21ff  (agent copy == local copy)

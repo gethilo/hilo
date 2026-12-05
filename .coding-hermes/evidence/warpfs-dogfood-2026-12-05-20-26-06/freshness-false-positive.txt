@@ -1,0 +1,33 @@
+False freshness warning after a warm that parsed the file — tick warpfs-dogfood-2026-12-05-20-26-06
+Product: HEAD 9759269 tree (binary from `git archive HEAD`); corpus: crier snapshot 087e050 in scratch.
+
+Reproduction A (new untracked file):
+  1. write internal/addressing/dogfood_probe.go (imports .../internal/archive)
+  2. hilo graph warm
+       -> "incremental: 0 modified, 1 added, 0 deleted (git dirty set)"
+       -> "incremental: re-resolving 2 file(s) whose edges a file-list change can upgrade"
+  3. hilo graph related internal/addressing/dogfood_probe.go        rc=0, warns=1
+       warning: graph is out of date — graph is as of git HEAD 361ca41..., but source file
+                internal/addressing/dogfood_probe.go changed in the working tree — run a full
+                `hilo graph warm`
+  4. second hilo graph warm; related again                            warns=1
+  5. third  hilo graph warm; related again                            warns=1
+  6. hilo graph clean && hilo graph warm (full rebuild); related      warns=1
+  7. git add + git commit the file; hilo graph warm; related          warns=0
+
+Reproduction B (tracked modification):
+  1. append a comment to internal/addressing/addressing.go
+  2. hilo graph clean && hilo graph warm                             rc=0
+  3. hilo graph related internal/addressing/addressing.go            warns=1 (same message)
+
+The data is fresh: the warm that ran after each edit re-parsed exactly that file. The message's
+remedy ("run a full hilo graph warm") is a no-op — only committing clears it.
+/metrics on this project (free port) reported graph.related stale_answers=5.
+
+Cause: hilo-graph/src/freshness.rs:221-226 check_query_staleness() treats ANY working-tree change
+since HEAD as stale; .vfs/graph/state.json records only last_warm_head, not the dirty set the warm
+ingested, so the condition is structurally true until commit.
+Emitted: hilo-cli/src/commands/graph.rs:2016 (related), :2187 (impact).
+
+Filed: DF-WARPFS-190. Nearby but distinct: DF-WARPFS-43-R2 (stats census sentence), INT-CI-027
+(CI test for a different message string).

@@ -1,0 +1,29 @@
+JIT-vs-warm-first census — tick warpfs-dogfood-2026-12-05-20-26-06
+Product: HEAD 9759269 tree, binary built from `git archive HEAD` (see install-leg-bunker.txt)
+Corpus: crier snapshot 087e050, 825 Go files, copied to scratch (no .vfs), `git init` + one commit.
+Project state: `hilo init` only — NO `hilo graph warm`.
+
+Command                                                     rc   stderr
+----------------------------------------------------------  ---  ------------------------------------------
+hilo graph related internal/addressing/addressing.go        0    (none)
+hilo graph impact  internal/addressing/addressing.go        1    error: No complete graph warm found. Run `hilo graph warm` first (project root: ...)
+hilo graph stats                                            1    error: No complete graph warm found. Run `hilo graph warm` first (project root: ...)
+hilo graph module  internal/addressing                      1    error: No complete graph warm found. Run `hilo graph warm` first (project root: ...)
+hilo graph untested                                         1    error: No complete graph warm found. Run `hilo graph warm` first (project root: ...)
+hilo graph understand "message dispatch"                    0    (none)
+hilo graph search "fanout"                                  0    (none)
+hilo graph audit --json                                     0    (none)
+
+Note: `stats` still refuses after `related` has already created .vfs/graph/graph.db via JIT
+(no .vfs/graph/state.json is written by the JIT path).
+
+Shipped claims contradicted:
+- hilo-cli/src/commands/graph.rs:3-5  "Queries (`related`, `impact`, `stats`) are JIT — they auto-parse files on first access."
+- hilo-cli/src/commands/graph.rs:44   "Day-to-day, queries are JIT (lazy) and do **not** require `warm` first."
+- `hilo graph warm --help` line 3     "Queries (`related`, `impact`) are JIT — they auto-parse files on first access and do NOT require `warm` first."  (copy: warm-help.txt)
+- docs/performance.md:53              "Cold JIT query (no cache at all) | 0.02 s | One file parsed on demand"
+
+Enforcement: require_completed_warm() hilo-cli/src/commands/graph.rs:2530, bail text :2545,
+called from run_impact:2157, run_stats:2582, run_module:4280, run_untested_files:4427.
+
+Filed: DF-WARPFS-189.

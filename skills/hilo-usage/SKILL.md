@@ -11,6 +11,30 @@ category: software-development
 
 On a disposable target checkout use `hilo init --no-hooks`, then `hilo graph warm` before impact queries. Bind `hilo --version` to the intended source revision: the executable used in this run was older and dirty, so its results do not establish current behavior. Crate-scoped results are broader than direct file imports; check representative results against source. See `docs/dogfood-warpfs-2026-12-05-211609.md` for the run and its limitations.
 
+## 2026-12-05 verified walk (tick warpfs-dogfood-2026-12-05-20-26-06) — HEAD build, use this over the caution above
+
+Built HEAD `9759269` from `git archive` on a bare agent through the no-sudo path (sha256
+`2ce227bd…`), ran it on an 825-file Go corpus (crier snapshot). Measured: `init` 0.01 s; cold
+`graph warm` **5.82 s** / 12,209 edges / 889 files; no-change warm 2.09 s; warm after one edit
+**1.97 s** with honest `incremental: 1 modified … Go=1` lines; point queries 0.04–0.41 s; `audit`
+1.25 s; MCP `initialize`/`tools/list` (20 tools)/`vfs_graph_impact` call clean; `serve --http`
+answers `/health` + `/metrics` and fails loudly (rc=1) when the port is taken. Time to first
+blast-radius answer ≈ 6.4 s. Evidence: `.coding-hermes/evidence/warpfs-dogfood-2026-12-05-20-26-06/`,
+report `docs/dogfood/2026-12-05-integration.md`.
+
+Read these before trusting the help text:
+- **`graph warm --help` overpromises JIT (DF-WARPFS-189).** With only `hilo init` run, `related`,
+  `understand`, `search` and `audit` answer, but `impact`, `stats`, `module` and `untested` exit 1
+  `No complete graph warm found`. Warm once before any of those four.
+- **A "graph is out of date … run a full `hilo graph warm`" warning right after a warm is a false
+  positive for uncommitted files (DF-WARPFS-190).** The warm already parsed the file; no number of
+  warms clears it — only committing does. Do not loop on warm; the data is fresh.
+- **The `File census` "predates the last warm" sentence is definitional noise (DF-WARPFS-43-R2)**:
+  compare all edge sources against import-contributing files, so it fires on graphs warmed seconds
+  ago. Size a graph from `Total edges` / `edges.jsonl`, not from that sentence.
+- Default `impact` depth is 10 and returns the full transitive closure (254 rows / 37 KB for a leaf
+  file). Start at `--max-depth 2` and read `scope=` / `via pkg:` per row.
+
 Hilo pre-computes a dependency graph for a codebase and answers structural
 questions (blast radius, importers, coverage, classification) without file
 reads — via CLI, MCP (20 tools), or FUSE xattrs. Rust workspace at repo
