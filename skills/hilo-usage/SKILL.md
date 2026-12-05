@@ -7,6 +7,10 @@ category: software-development
 
 # Using Hilo (warpfs) — field guide for agents
 
+## 2026-12-05 dogfood caution
+
+On a disposable target checkout use `hilo init --no-hooks`, then `hilo graph warm` before impact queries. Bind `hilo --version` to the intended source revision: the executable used in this run was older and dirty, so its results do not establish current behavior. Crate-scoped results are broader than direct file imports; check representative results against source. See `docs/dogfood-warpfs-2026-12-05-211609.md` for the run and its limitations.
+
 Hilo pre-computes a dependency graph for a codebase and answers structural
 questions (blast radius, importers, coverage, classification) without file
 reads — via CLI, MCP (20 tools), or FUSE xattrs. Rust workspace at repo

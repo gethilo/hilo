@@ -2416,3 +2416,7 @@ nothing the owner's row does not.
 ## 2026-11-26 — warpfs-dogfood-2026-11-26-19-30-27
 
 Verdict: UNKNOWN-VALUE for target d2326e4; real-use probe used an older dirty binary. Fresh-install battery PARTIAL and running on bunker-mvp agent 57cf0b82; no install pass claimed. See docs/dogfood-warpfs-2026-11-26-193027.md and .coding-hermes/evidence/warpfs-dogfood-2026-11-26-19-30-27/ for evidence and collection instructions. No new findings filed.
+
+## 2026-12-05 — warpfs-dogfood-2026-12-05-21-16-09
+
+Verdict: UNKNOWN for target 9759269d8bbcc7257b4983381190522719f5a919. Consumer walk used an older dirty binary; clean target build exceeded 120 seconds. Fresh bunker battery is RUNNING on bunker-mvp agent 1edd9850; install and teardown are unverified. No new finding rows. Details and timing limitations: docs/dogfood-warpfs-2026-12-05-211609.md. Usage guidance: docs/dogfood-warpfs-2026-12-05-211609-usage.md. Durable battery handoff: /home/kara/.hermes/qa/evidence/warpfs-dogfood-20261205-211609/HANDOFF.txt.

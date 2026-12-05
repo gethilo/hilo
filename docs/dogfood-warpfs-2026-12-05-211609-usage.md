@@ -1,0 +1,3 @@
+# Reproducing the Hilo impact workflow
+
+Use a disposable checkout of the codebase to be inspected. Build Hilo from the exact revision you intend to evaluate; `hilo --version` should identify the build, and a dirty or older build is not proof for the target revision. Follow README install prerequisites. In the disposable checkout run `hilo init --no-hooks`, `hilo graph warm`, then `hilo graph impact <path> --max-depth 2`. Inspect the returned scopes and provenance: crate-scoped rows are broader than direct file imports. Compare representative results against the actual imports before trusting a blast-radius decision. The 2026-12-05 dogfood used an older binary and could not validate the current revision; see the accompanying report.
