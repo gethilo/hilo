@@ -2489,3 +2489,18 @@ Left behind: `docs/dogfood/2026-12-05-integration.md` (integration report), the 
 reproduction, install-leg log, warm --help copy, MCP transcript). Scratch tree:
 `/home/kara/.hermes/cache/scratch/dogfood-warpfs-2026-12-05-20-26-06/`.
 Scope note: this is a test corpus (crier snapshot) and a scratch project; no live data was touched.
+
+## 2026-12-05 — warpfs dogfood: delivery 2 (re-fire) — no-op provenance
+
+Delivery 2 of tick `warpfs-dogfood-2026-12-05-20-26-06` (the label arrived twice; delivery 1 is the
+HEAD-built walk entry above). Stand-down proof at 22:41Z: HEAD == origin/master == ab3adc3, clean
+tree; `git diff --name-only 9759269..HEAD` restricted to product paths (record-only allowlist
+`.coding-hermes/`, `docs/dogfood*`, `skills/hilo-usage/` excluded) is EMPTY — the product is still
+the tree delivery 1 tested, so no real-use or perf leg was re-run. Prior artifacts re-read at the
+remote tip: DF-WARPFS-189 and DF-WARPFS-190 pending, the walk log entry present exactly once, the
+tick memory key present once. Install leg stands as delivery 1's bare dedi-2 no-sudo PASS
+(binary sha256 `2ce227bd…`, agent destroyed); it was neither re-run nor a SKIPPED. The sibling tick
+`warpfs-dogfood-2026-12-05-21-16-09`'s bunker-qa battery (bunker-mvp agent 1edd9850) had no new
+evidence rows since 16:48 local and remains ungraded. Zero rows filed; zero measurements re-taken.
+Memory receipt: `/project/warpfs/dogfood/ticks/warpfs-dogfood-2026-12-05-20-26-06-fire2`
+(id 92876979-523f-48fa-b1bd-0053ae93eb5e).
