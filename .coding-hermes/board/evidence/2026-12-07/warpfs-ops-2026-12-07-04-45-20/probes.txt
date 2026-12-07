@@ -1,0 +1,40 @@
+# warpfs-ops-2026-12-07-04-45-20 — QA-WARPFS-034 re-verification probes
+# measured_live_at: 2026-12-07T04:50:21Z (controller clock, date -u)
+# published_tip: c6acee06b07bef68af9279876fb93c4f329fc647 (origin/master, fetched pre-probe)
+# controller checkout: /home/kara/warpfs (canonical root for gethilo/hilo, warpfs project)
+
+$ bunker list --server dedi-2 --status all
+bunker: reading server "dedi-2"
+No agents found.
+list_rc=0
+
+$ bunker info --server dedi-2 db92ed44
+bunker: reading server "dedi-2"
+bunker: get agent: not_found: agent "db92ed44" not found
+info_rc=1
+
+$ bunker list --server dedi-2 --json
+bunker: unknown flag: --json
+json_rc=1
+# NOTE: the acceptance's literal proof command is invalid on the installed CLI.
+# Working proof command for this CLI/daemon: bunker list --server dedi-2 --status all.
+# This rc=1 was already measured by ops fire warpfs-ops-2026-12-01-15-26-46 (audit 10287)
+# and is re-measured verbatim this fire.
+
+$ bunker --version
+bunker 0.3.0
+  commit:     0422dae7
+  built:      2026-11-11T12:33:23Z
+  go version: go1.26.10
+  platform:   linux/amd64
+
+# evidence_run_id census, origin/master .coding-hermes/board/tasks.jsonl:
+#   464 NULL
+#     1 gap121-verify-2026-11-03-granularity
+#     1 39548391007
+# (jq -r 'select(type=="object" and .status=="complete") | (.evidence_run_id // "NULL")' | sort | uniq -c)
+
+# tick-census, scheduler.db (sqlite3 -readonly):
+#   warpfs-ops-2026-12-07-04-45-20  running   (this fire)
+#   warpfs-ops-2026-12-06-02-10-54  failed    (0 published events, 0 notes, no residue to adopt)
+#   warpfs-ops-2026-12-06-02-10-40  failed    (0 published events, 0 notes, no residue to adopt)

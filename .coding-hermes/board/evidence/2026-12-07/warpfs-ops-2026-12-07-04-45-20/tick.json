@@ -1,0 +1,21 @@
+{
+  "tick_slug": "warpfs-ops-2026-12-07-04-45-20",
+  "measured_at_utc": "2026-12-07T04:50:21Z",
+  "actor_lane": "warpfs-ops",
+  "task_id": "QA-WARPFS-034",
+  "row_id": "QA-WARPFS-034",
+  "published_tip": "c6acee06b07bef68af9279876fb93c4f329fc647",
+  "verdict": "premise_refuted_on_installed_cli_daemon",
+  "cli_identity": "bunker 0.3.0 commit 0422dae7 built 2026-11-11T12:33:23Z go1.26.10 (unchanged since fire 9 of warpfs-ops-2026-12-05-23-58-56)",
+  "arm_grades": {
+    "A_destroy_then_list_db92ed44": "unsatisfiable-by-construction: target agent absent (bunker info db92ed44 -> not_found rc=1; list --status all -> 'No agents found.' rc=0 at 2026-12-07T04:50Z); the 24.5 GB home was reclaimed daemon-side with no DestroyAgent audit trail (fires 1-2 finding), so no destroy can be performed against the named agent",
+    "B_cli_nonzero_on_incomplete_destroy": "MEASURED, PROVEN at fire 9 (warpfs-ops-2026-12-05-23-58-56): controlled client-deadline injection gave rc=1, stderr 'bunker: destroy agent: deadline_exceeded: context deadline exceeded', stdout 'NOT confirmed destroyed'; success path fresh-agent destroy -> gone rc=0",
+    "C_both_paths_recorded": "MEASURED: archive-enabled destroy measured fire 9 probe 1; purge --force destroy measured fires 2/3/9 (rc=0, idempotent for unknown ids)"
+  },
+  "defect_status": "destroy ack-then-survive (rc=0 twice while agent stays listed) does NOT reproduce on bunker 0.3.0 / daemon with dedi-2",
+  "gate_blocker": "close refused structurally: boardctl --status complete REQUIRES --evidence-run-id (TR-251); evidence_run_id census on origin/master tasks.jsonl = 464/466 completed rows NULL, so the gate postdates every completion; no judge run is minted for a measurement-only premise-refuted row (the row's product is not code)",
+  "row_disposition": "kept pending with owner-directed note; audit event attached via --evidence-artifact route (no run id exists anywhere for this repo)",
+  "evidence_path": ".coding-hermes/board/evidence/2026-12-07/warpfs-ops-2026-12-07-04-45-20/probes.txt",
+  "evidence_sha256": "696fef3817a03016a2737371cf83e17c57ef70193a7202d75112f475218b1bca",
+  "next_fire_contract": "do not re-census dedi-2 or re-run destroy probes (premise refuted, arm B proven); only owner action can close: re-scope arm A or grant a premise-refuted close route"
+}
